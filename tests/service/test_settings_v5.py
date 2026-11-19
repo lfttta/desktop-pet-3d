@@ -369,9 +369,12 @@ def test_behavior_and_vision_round_trip(tmp_path):
                    'max_dimension': 640, 'proactive_interval_seconds': 600},
     })
     assert saved['behavior']['walk_enabled'] is False
-    assert saved['vision'] == {'enabled': True, 'model': 'vision-small',
-                              'max_dimension': 640,
-                              'proactive_interval_seconds': 600}
+    # A partial vision patch keeps the four keys it named and fills the policy
+    # keys from the defaults; the merged document is what gets stored.
+    expected = dict(VISION_DEFAULTS)
+    expected.update({'enabled': True, 'model': 'vision-small',
+                     'max_dimension': 640, 'proactive_interval_seconds': 600})
+    assert saved['vision'] == expected
     assert SettingsStore(tmp_path).settings == saved
 
 

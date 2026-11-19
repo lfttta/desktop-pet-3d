@@ -26,6 +26,7 @@ per-call model parameter.
 
 import base64
 import ctypes
+from datetime import datetime
 import math
 import queue
 import struct
@@ -42,7 +43,10 @@ from service.protocol import ProtocolError
 from service.secrets import SecretsError, load_key_for
 from service.settings import (VISION_DEFAULTS, VISION_MAX_DIMENSION_RANGE,
                               VISION_MAX_MODEL_CHARS,
-                              VISION_PROACTIVE_INTERVAL_RANGE)
+                              VISION_PROACTIVE_INTERVAL_RANGE,
+                              VISION_PROACTIVE_MAX_PER_DAY_RANGE,
+                              VISION_PROACTIVE_MIN_SECONDS_RANGE)
+from service.vision_gate import ProactiveGate, signature
 
 NAME = 'vision'
 CAPABILITY = {
@@ -132,6 +136,20 @@ def read_vision_settings(settings):
     interval = group.get('proactive_interval_seconds')
     if type(interval) is int and MIN_PROACTIVE_INTERVAL <= interval <= MAX_PROACTIVE_INTERVAL:
         result['proactive_interval_seconds'] = interval
+    for key, (low, high) in (('min_seconds_between', VISION_PROACTIVE_MIN_SECONDS_RANGE),
+                             ('max_per_day', VISION_PROACTIVE_MAX_PER_DAY_RANGE)):
+        value = group.get(key)
+        if type(value) is int and low <= value <= high:
+            result[key] = value
+    threshold = group.get('change_threshold')
+    if type(threshold) in (int, float) and 0.0 <= float(threshold) <= 1.0:
+        result['change_threshold'] = float(threshold)
+    quiet_start = group.get('quiet_start')
+    if type(quiet_start) is str:
+        result['quiet_start'] = quiet_start
+    quiet_end = group.get('quiet_end')
+    if type(quiet_end) is str:
+        result['quiet_end'] = quiet_end
     return result
 
 
@@ -439,7 +457,12 @@ class VisionService:
         self._tick_registered = False
         self._closed = False
         self._last_proactive_capture = None
+        self._proactive_attempt_at = None
         self._last_proactive_check = None
+        # The proactive policy (quiet hours, spacing, daily cap, unchanged
+        # screen, failure circuit). Created on first use so the settings that
+        # size it are read from the live document.
+        self.gate = None
 
     # -- public surface -------------------------------------------------
 
@@ -465,6 +488,8 @@ class VisionService:
         Shares the attach() guard, so a later command-side attach() does not
         register a second hook.
         """
+        if self._ensure_gate() is None:
+            return
         if self.runtime is None:
             self.runtime = runtime
         if self._tick_registered:
@@ -474,6 +499,20 @@ class VisionService:
         except (RuntimeError, TypeError):
             return
         self._tick_registered = True
+
+    def _ensure_gate(self):
+        """Create the proactive policy from the live settings, once."""
+        if self.gate is not None:
+            return self.gate
+        config = read_vision_settings(self._settings())
+        try:
+            self.gate = ProactiveGate(
+                min_seconds=config['min_seconds_between'],
+                max_per_day=config['max_per_day'],
+                change_threshold=config['change_threshold'])
+        except Exception:
+            return None
+        return self.gate
 
     def submit(self, prompt=DEFAULT_PROMPT, monitor=None, ctx=None, kind='command'):
         """Validate and gate on the service thread, then start one worker.
@@ -534,26 +573,43 @@ class VisionService:
     def maybe_capture(self, now=None, prompt=None, monitor=None):
         """Proactive capture-and-describe entry point for a scheduler tick.
 
-        Returns the request id when a capture was started, else None. Only
-        acts when vision.enabled is on and should_capture() says the interval
-        elapsed; the attempt timestamp is recorded even when the call later
-        fails, so a broken endpoint is not retried every tick.
+        Returns the request id when a capture was started, else None. The gate
+        (quiet hours, spacing, daily cap, unchanged screen, failure circuit)
+        lives in ``service.vision_gate`` because none of it needs a display;
+        this method only wires it to the service's clock and settings.
         """
         if self._closed:
             return None
         config = read_vision_settings(self._settings())
         if not config['enabled'] or not self.capture_available():
             return None
+        if self.gate is None:
+            # Tests and tooling call maybe_capture without bind(); creating the
+            # policy here keeps the entry point self-contained.
+            self._ensure_gate()
+            if self.gate is None:
+                return None
         moment = float(self.clock()) if now is None else now
+        local = (datetime.fromtimestamp(moment) if _finite_number(moment)
+                 else datetime.now())
+        verdict, reason = self.gate.allowed(
+            local, quiet_start=config['quiet_start'], quiet_end=config['quiet_end'])
+        if not verdict:
+            self._log('proactive_skipped', reason)
+            return None
         if not should_capture(moment, self._last_proactive_capture,
                               config['proactive_interval_seconds']):
             return None
+        # The attempt is recorded before the call so a broken endpoint is not
+        # retried every tick; `_deliver` promotes it to a success or a failure.
         self._last_proactive_capture = moment
+        self._proactive_attempt_at = moment
         try:
             return self.submit(prompt=prompt or DEFAULT_PROMPT, monitor=monitor,
                                ctx=None, kind='proactive')
         except VisionError as exc:
             self._log('proactive_skipped', exc.code)
+            self.gate.note_failure(local)
             return None
 
     def poll(self, now=None):
@@ -657,6 +713,9 @@ class VisionService:
             png = shot.get('png') if isinstance(shot, dict) else None
             if type(png) is not bytes or not png:
                 raise VisionError('capture_failed', 'The capture returned no image.')
+            # The signature is taken before the bytes are dropped; it is what
+            # lets the next tick tell an unchanged screen from a new one.
+            sig = signature(png)
             messages = build_vision_messages(png, prompt)
             del png, shot  # the image is never persisted or logged
             provider = self._provider(active['ai_settings'], config['model'])
@@ -668,7 +727,8 @@ class VisionService:
                                     'The provider returned no text.', True)
             self.circuit.record_success()
             result = {'kind': 'done', 'text': text.strip(),
-                      'usage': completion.usage, 'model': completion.model}
+                      'usage': completion.usage, 'model': completion.model,
+                      'signature': sig}
         except ProviderError as exc:
             if exc.code == 'cancelled' or self._cancel.is_set():
                 result = {'kind': 'cancelled'}
@@ -697,6 +757,7 @@ class VisionService:
         kind = result['kind']
         ai_settings = result.get('ai_settings') or {}
         ctx = result.get('ctx')
+        self._note_gate(result)
         if kind == 'done':
             usage = self.budget.record(result['request_id'], result.get('model', ''),
                                        result.get('usage') or {}, ai_settings)
@@ -718,6 +779,23 @@ class VisionService:
             if ctx is not None:
                 _emit(ctx, 'vision.error', payload)
             # Proactive failures stay in the diagnostic log; no bubble frame.
+
+    def _note_gate(self, result):
+        """Feed one finished capture back into the proactive policy.
+
+        Only a proactive attempt counts: a manual "看一眼" is user-initiated and
+        must not spend the daily allowance or trip the failure circuit.
+        """
+        if self.gate is None or result.get('source') != 'proactive':
+            return
+        moment = self._proactive_attempt_at
+        if not _finite_number(moment):
+            moment = float(self.clock())
+        local = datetime.fromtimestamp(moment)
+        if result['kind'] == 'done':
+            self.gate.note_capture(local, result.get('signature'))
+        elif result['kind'] == 'error':
+            self.gate.note_failure(local)
 
     def _log(self, code, message=''):
         """Event codes only; image data, prompts and keys never pass here."""

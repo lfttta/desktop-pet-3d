@@ -332,7 +332,11 @@ def test_read_vision_settings_defaults_and_clamps():
     assert read_vision_settings(None) == VISION_DEFAULTS
     good = {'enabled': True, 'model': 'gpt-4o-mini', 'max_dimension': 640,
             'proactive_interval_seconds': 600}
-    assert read_vision_settings({'vision': good}) == good
+    # The proactive-policy keys the group did not carry come back as their
+    # defaults, so the caller always sees one complete document.
+    expected = dict(VISION_DEFAULTS)
+    expected.update(good)
+    assert read_vision_settings({'vision': good}) == expected
     bad = {'enabled': 'yes', 'model': 5, 'max_dimension': 10,
            'proactive_interval_seconds': 5}
     assert read_vision_settings({'vision': bad}) == VISION_DEFAULTS

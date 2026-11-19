@@ -228,6 +228,11 @@ const VISION_DEFAULTS := {
 	"model": "",
 	"max_dimension": 1280,
 	"proactive_interval_seconds": 1800,
+	"min_seconds_between": 300,
+	"max_per_day": 12,
+	"change_threshold": 0.02,
+	"quiet_start": "23:00",
+	"quiet_end": "08:00",
 }
 # spin boxes must cover the full service ranges or a saved value is silently
 # clamped on the way back: service/settings.py allows max_dimension 64..7680 and
@@ -236,6 +241,10 @@ const VISION_MAX_DIMENSION_MIN := 64
 const VISION_MAX_DIMENSION_MAX := 7680
 const VISION_INTERVAL_MIN := 60
 const VISION_INTERVAL_MAX := 86400
+const VISION_MIN_GAP_MIN := 30
+const VISION_MIN_GAP_MAX := 3600
+const VISION_MAX_PER_DAY_MIN := 0
+const VISION_MAX_PER_DAY_MAX := 96
 # The service hands `vision.model` to the provider as-is; an empty value means
 # "use ai.model", which is why the placeholder names the chat model instead.
 const VISION_MODEL_MAX_CHARS := 200
@@ -343,6 +352,10 @@ var vision_enabled: CheckButton
 var vision_model: LineEdit
 var vision_max_dimension: SpinBox
 var vision_interval: SpinBox
+var vision_min_gap: SpinBox
+var vision_max_per_day: SpinBox
+var vision_quiet_start: LineEdit
+var vision_quiet_end: LineEdit
 var vision_status: Label
 var _service
 var _requests := {}
@@ -778,6 +791,18 @@ func _build_autonomy_page() -> void:
 	_row(page, "截图最长边（像素）", vision_max_dimension)
 	vision_interval = _spin(VISION_INTERVAL_MIN, VISION_INTERVAL_MAX, 60)
 	_row(page, "主动识屏间隔（秒）", vision_interval)
+	vision_min_gap = _spin(VISION_MIN_GAP_MIN, VISION_MIN_GAP_MAX, 30)
+	_row(page, "两次识屏最小间隔（秒）", vision_min_gap)
+	vision_max_per_day = _spin(VISION_MAX_PER_DAY_MIN, VISION_MAX_PER_DAY_MAX, 1)
+	_row(page, "每天最多几次", vision_max_per_day)
+	vision_quiet_start = LineEdit.new()
+	vision_quiet_start.max_length = 5
+	vision_quiet_start.placeholder_text = "HH:MM"
+	_row(page, "识屏安静开始", vision_quiet_start)
+	vision_quiet_end = LineEdit.new()
+	vision_quiet_end.max_length = 5
+	vision_quiet_end.placeholder_text = "HH:MM"
+	_row(page, "识屏安静结束", vision_quiet_end)
 	vision_status = Label.new()
 	vision_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	vision_status.text = "识屏未接入。"
@@ -1025,6 +1050,12 @@ func populate(settings: Dictionary) -> void:
 		float(VISION_MAX_DIMENSION_MIN), float(VISION_MAX_DIMENSION_MAX))
 	vision_interval.value = clampf(float(vision.get("proactive_interval_seconds", VISION_DEFAULTS.proactive_interval_seconds)),
 		float(VISION_INTERVAL_MIN), float(VISION_INTERVAL_MAX))
+	vision_min_gap.value = clampf(float(vision.get("min_seconds_between", VISION_DEFAULTS.min_seconds_between)),
+		float(VISION_MIN_GAP_MIN), float(VISION_MIN_GAP_MAX))
+	vision_max_per_day.value = clampf(float(vision.get("max_per_day", VISION_DEFAULTS.max_per_day)),
+		float(VISION_MAX_PER_DAY_MIN), float(VISION_MAX_PER_DAY_MAX))
+	vision_quiet_start.text = str(vision.get("quiet_start", VISION_DEFAULTS.quiet_start))
+	vision_quiet_end.text = str(vision.get("quiet_end", VISION_DEFAULTS.quiet_end))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
@@ -1383,6 +1414,10 @@ func _save() -> void:
 			"model": vision_model.text.strip_edges(),
 			"max_dimension": int(vision_max_dimension.value),
 			"proactive_interval_seconds": int(vision_interval.value),
+			"min_seconds_between": int(vision_min_gap.value),
+			"max_per_day": int(vision_max_per_day.value),
+			"quiet_start": vision_quiet_start.text.strip_edges(),
+			"quiet_end": vision_quiet_end.text.strip_edges(),
 		}
 	# bubble/greeting are schema v7 groups; an older service rejects the whole
 	# patch when it sees keys it does not know.
@@ -1754,6 +1789,10 @@ func _refresh_controls() -> void:
 	vision_model.editable = vision_ready
 	vision_max_dimension.editable = vision_ready
 	vision_interval.editable = vision_ready
+	vision_min_gap.editable = vision_ready
+	vision_max_per_day.editable = vision_ready
+	vision_quiet_start.editable = vision_ready
+	vision_quiet_end.editable = vision_ready
 	# Desktop controls stay unavailable once the service reported the command
 	# as missing, or when the service is too old to accept the desktop group:
 	# saving a setting the service cannot honour silently drops the choice.

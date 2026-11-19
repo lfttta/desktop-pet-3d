@@ -178,6 +178,14 @@ VISION_DEFAULTS = {
     'model': '',
     'max_dimension': 1280,
     'proactive_interval_seconds': 1800,
+    # Proactive-capture policy. There is no window blacklist: the desktop
+    # monitor never reads window titles or process names, so the gate is
+    # time/frequency based (see service/vision_gate.py).
+    'min_seconds_between': 300,
+    'max_per_day': 12,
+    'change_threshold': 0.02,
+    'quiet_start': '23:00',
+    'quiet_end': '08:00',
 }
 PRIVACY_DEFAULTS = {
     'log_prompts': False,
@@ -814,6 +822,8 @@ def _validate_greeting(key, value):
 
 VISION_MAX_DIMENSION_RANGE = (64, 7680)
 VISION_PROACTIVE_INTERVAL_RANGE = (60, 86400)
+VISION_PROACTIVE_MIN_SECONDS_RANGE = (30, 3600)
+VISION_PROACTIVE_MAX_PER_DAY_RANGE = (0, 96)
 VISION_MAX_MODEL_CHARS = 200
 
 
@@ -830,6 +840,14 @@ def _validate_vision(key, value):
         return _integer(value, *VISION_MAX_DIMENSION_RANGE)
     if key == 'proactive_interval_seconds':
         return _integer(value, *VISION_PROACTIVE_INTERVAL_RANGE)
+    if key == 'min_seconds_between':
+        return _integer(value, *VISION_PROACTIVE_MIN_SECONDS_RANGE)
+    if key == 'max_per_day':
+        return _integer(value, *VISION_PROACTIVE_MAX_PER_DAY_RANGE)
+    if key == 'change_threshold':
+        return _number(value, 0.0, 1.0)
+    if key in ('quiet_start', 'quiet_end'):
+        return _time_of_day(value)
     raise ValidationError('unsupported vision setting')
 
 

@@ -1,12 +1,18 @@
 """Encrypted API-key storage for the local single-user service.
 
-On Windows the key is protected with the current user's DPAPI profile and
+On Windows the keys are protected with the current user's DPAPI profile and
 written to ``<data-dir>/secrets.bin``. The file never contains plaintext:
 unavailable platforms and unreadable blobs raise explicit errors instead of
 falling back to a plain file.
+
+Schema v12 keys each endpoint separately, so the file holds a
+``{provider_id: key}`` map. A v11 file holds one bare key; it is read as the
+``default`` entry and rewritten in the map form on the next save, so an
+upgraded install keeps working without the user re-entering anything.
 """
 
 import ctypes
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,7 +20,11 @@ import tempfile
 
 MAGIC = b'PET3D-SECRETS-1\n'
 MAX_KEY_BYTES = 16384
+MAX_PROVIDER_ID_CHARS = 64
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
+# The key the single-endpoint v11 file migrates into, matching
+# service/settings.py DEFAULT_PROVIDER_ID.
+LEGACY_PROVIDER_ID = 'default'
 
 
 class SecretsError(Exception):
@@ -113,7 +123,12 @@ def _atomic_write(path, content):
 
 
 class SecretStore:
-    """Encrypted key file owned by one data directory."""
+    """Encrypted key file owned by one data directory.
+
+    The file stores one key per endpoint. The public surface keeps the
+    single-key helpers (`save`/`load`/`clear` without an id) so existing callers
+    and tests keep working; those target the ``default`` endpoint.
+    """
 
     def __init__(self, directory):
         self.path = Path(directory) / 'secrets.bin'
@@ -122,13 +137,18 @@ class SecretStore:
     def available(self):
         return sys.platform == 'win32'
 
-    def save(self, key):
+    def save(self, key, provider_id=LEGACY_PROVIDER_ID):
+        """Store one endpoint's key, preserving the other endpoints' keys."""
         if type(key) is not str or not key:
             raise SecretsError('invalid_key', 'An API key string is required.')
+        provider_id = _provider_id(provider_id)
         data = key.encode('utf-8')
         if len(data) > MAX_KEY_BYTES:
             raise SecretsError('invalid_key', 'The API key is too long.')
-        blob = _protect(data)
+        # A first save has no file yet, so a missing store reads as "no keys".
+        keys = self._read_map(missing_ok=True)
+        keys[provider_id] = key
+        blob = _protect(json.dumps(keys, sort_keys=True).encode('utf-8'))
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write(self.path, MAGIC + blob)
@@ -136,12 +156,56 @@ class SecretStore:
             raise SecretsError('secrets_unavailable',
                                'The key could not be saved securely.') from exc
 
-    def load(self):
+    def load(self, provider_id=LEGACY_PROVIDER_ID):
+        keys = self._read_map()
+        if provider_id not in keys:
+            raise SecretsError('secrets_missing',
+                               'No API key is configured for this endpoint.')
+        return keys[provider_id]
+
+    def clear(self, provider_id=None):
+        """Remove one endpoint's key, or the whole file when no id is given."""
+        if provider_id is None:
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise SecretsError('secrets_unreadable',
+                                   'The stored key could not be removed.') from exc
+            return True
+        provider_id = _provider_id(provider_id)
+        keys = self._read_map(missing_ok=True)
+        if provider_id not in keys:
+            return False
+        del keys[provider_id]
+        try:
+            if keys:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                blob = _protect(json.dumps(keys, sort_keys=True).encode('utf-8'))
+                _atomic_write(self.path, MAGIC + blob)
+            else:
+                self.path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            raise SecretsError('secrets_unavailable',
+                               'The key could not be removed securely.') from exc
+        return True
+
+    def stored_ids(self):
+        """Endpoint ids that currently hold a key; never returns the keys."""
+        return sorted(self._read_map(missing_ok=True))
+
+    def _read_map(self, missing_ok=False):
+        """Return ``{provider_id: key}``; a v11 single-key file becomes one entry."""
         try:
             raw = self.path.read_bytes()
-        except FileNotFoundError as exc:
+        except FileNotFoundError:
+            if missing_ok:
+                return {}
             raise SecretsError('secrets_missing',
-                               'No API key is configured.') from exc
+                               'No API key is configured.') from None
         except OSError as exc:
             raise SecretsError('secrets_unreadable',
                                'The stored key could not be read.') from exc
@@ -156,25 +220,37 @@ class SecretStore:
             raise SecretsError('secrets_unsupported',
                                'Secure key storage is only available on Windows.')
         try:
-            data = _unprotect(blob)
-            key = data.decode('utf-8')
+            text = _unprotect(blob).decode('utf-8')
         except UnicodeDecodeError as exc:
             raise SecretsError('secrets_unreadable',
                                'The stored key is not valid text.') from exc
-        if not key:
+        if not text:
             raise SecretsError('secrets_unreadable',
                                'The stored key is empty.')
-        return key
+        # A v11 file holds the bare key, which is never valid JSON in practice
+        # (keys are opaque tokens). A JSON object is always the map form.
+        if text.startswith('{'):
+            try:
+                value = json.loads(text)
+            except ValueError as exc:
+                raise SecretsError('secrets_unreadable',
+                                   'The stored key file is not valid JSON.') from exc
+            if not isinstance(value, dict):
+                raise SecretsError('secrets_unreadable',
+                                   'The stored key map is not an object.')
+            result = {}
+            for key_id, key in value.items():
+                if type(key) is str and key:
+                    result[str(key_id)] = key
+            return result
+        return {LEGACY_PROVIDER_ID: text}
 
-    def clear(self):
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            return False
-        except OSError as exc:
-            raise SecretsError('secrets_unreadable',
-                               'The stored key could not be removed.') from exc
-        return True
+
+def _provider_id(value):
+    if type(value) is not str or not value or len(value) > MAX_PROVIDER_ID_CHARS:
+        raise SecretsError('invalid_key',
+                           'The endpoint id must be a short non-empty string.')
+    return value
 
 
 def secret_store_for(store):
@@ -187,12 +263,31 @@ def secret_store_for(store):
     return SecretStore(directory)
 
 
-def load_key_for(store):
-    """Load the configured key without ever persisting or echoing it."""
+def active_provider_id(store):
+    """The endpoint id the settings document currently points at."""
+    settings = getattr(store, 'settings', None)
+    if isinstance(settings, dict):
+        ai = settings.get('ai')
+        if isinstance(ai, dict):
+            value = ai.get('active')
+            if type(value) is str and value:
+                return value
+    return LEGACY_PROVIDER_ID
+
+
+def load_key_for(store, provider_id=None):
+    """Load one endpoint's key without ever persisting or echoing it."""
     supplier = getattr(store, 'ai_key_provider', None)
     if supplier is not None:
         value = supplier()
         if type(value) is not str or not value.strip():
             raise SecretsError('secrets_missing', 'No API key is configured.')
         return value
-    return secret_store_for(store).load()
+    backend = secret_store_for(store)
+    # A v11 backend implements `load()` with no arguments. Fall back to it when
+    # the endpoint-aware signature is not available, so an injected fake (tests,
+    # tooling) keeps working without knowing about endpoint ids.
+    try:
+        return backend.load(active_provider_id(store) if provider_id is None else provider_id)
+    except TypeError:
+        return backend.load()

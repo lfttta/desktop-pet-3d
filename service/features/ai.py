@@ -8,7 +8,8 @@ import time
 
 from service.ai.provider import OpenAICompatibleProvider, ProviderError
 from service.protocol import ProtocolError
-from service.secrets import SecretsError, load_key_for, secret_store_for
+from service.secrets import (SecretsError, active_provider_id, load_key_for,
+                             secret_store_for)
 
 MAX_KEY_LENGTH = 4096
 
@@ -20,20 +21,51 @@ def _key(request, store):
         raise ProtocolError(exc.code, exc.message, request['id']) from None
 
 
+def save_key_for(store, key, provider_id=None):
+    """Store one endpoint's key, falling back to the v11 single-key backend."""
+    backend = secret_store_for(store)
+    target = provider_id if provider_id is not None else active_provider_id(store)
+    try:
+        backend.save(key, target)
+    except TypeError:
+        # A v11 backend (or an injected fake) only knows the single-key form.
+        backend.save(key)
+
+
+def clear_key_for(store, provider_id=None):
+    backend = secret_store_for(store)
+    if provider_id is None:
+        return backend.clear()
+    try:
+        return backend.clear(provider_id)
+    except TypeError:
+        return backend.clear()
+
+
 def set_key(request, store, ctx):
     key = request['payload'].get('key')
     if type(key) is not str or not key.strip() or len(key) > MAX_KEY_LENGTH:
         raise ProtocolError('invalid_request', 'ai.set_key requires a non-empty key string.', request['id'])
+    provider_id = request['payload'].get('provider_id')
+    if provider_id is not None and (type(provider_id) is not str or not provider_id
+                                    or len(provider_id) > 64):
+        raise ProtocolError('invalid_request',
+                            'provider_id must be a short non-empty string.', request['id'])
     try:
-        secret_store_for(store).save(key)
+        save_key_for(store, key, provider_id)
     except SecretsError as exc:
         raise ProtocolError(exc.code, exc.message, request['id']) from None
-    return 'result', {'saved': True}
+    return 'result', {'saved': True, 'provider_id': provider_id or active_provider_id(store)}
 
 
 def clear_key(request, store, ctx):
+    provider_id = request['payload'].get('provider_id')
+    if provider_id is not None and (type(provider_id) is not str or not provider_id
+                                    or len(provider_id) > 64):
+        raise ProtocolError('invalid_request',
+                            'provider_id must be a short non-empty string.', request['id'])
     try:
-        cleared = secret_store_for(store).clear()
+        cleared = clear_key_for(store, provider_id)
     except SecretsError as exc:
         raise ProtocolError(exc.code, exc.message, request['id']) from None
     return 'result', {'cleared': bool(cleared)}

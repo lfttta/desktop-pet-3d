@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -31,8 +31,11 @@ AI_EMBEDDING_DEFAULTS = {
     'model': '',
     'dimensions': 0,
 }
-AI_DEFAULTS = {
-    'provider': 'deepseek',
+# One API endpoint. The user can keep several and switch the active one; only
+# the active endpoint's fields are projected onto the flat `ai.*` keys below, so
+# every existing consumer keeps reading `settings['ai']` unchanged.
+AI_PROVIDER_DEFAULTS = {
+    'name': 'deepseek',
     'base_url': 'https://api.deepseek.com',
     'chat_path': '/v1/chat/completions',
     'model': 'deepseek-chat',
@@ -41,12 +44,65 @@ AI_DEFAULTS = {
     'connect_timeout_ms': 5000,
     'request_timeout_ms': 30000,
     'max_retries': 1,
-    'daily_token_budget': 120000,
-    'monthly_cost_budget': 15.0,
     'currency': 'USD',
     'input_price_per_million': 0.0,
     'output_price_per_million': 0.0,
+    # An empty vision model reuses `model`. `deepseek-chat` was measured to
+    # accept `image_url` parts (the server routes it to deepseek-flash), so it
+    # is a working default rather than a placeholder.
+    'vision_model': '',
+    # `auto` sends no thinking parameter at all; `enabled` sends the thinking
+    # block plus `reasoning_effort`; `disabled` sends the disabling block.
+    'thinking': 'auto',
+    'reasoning_effort': 'high',
     'embedding': deepcopy(AI_EMBEDDING_DEFAULTS),
+}
+DEFAULT_PROVIDER_ID = 'default'
+THINKING_MODES = ('auto', 'enabled', 'disabled')
+REASONING_EFFORT_MODES = ('low', 'high', 'max')
+# Keyless engines scrape the public results page; the two back each other up
+# because either one can decide to demand a captcha.
+WEB_SEARCH_ENGINES = ('baidu', 'duckduckgo', 'bocha', 'tavily')
+KEYLESS_SEARCH_ENGINES = ('baidu', 'duckduckgo')
+WEB_SEARCH_DEFAULTS = {
+    'enabled': False,
+    'engine': 'baidu',
+    'max_results': 5,
+    'fetch_pages': False,
+}
+# Per-endpoint keys. `provider` is the flat projection of the entry's `name`.
+AI_PROVIDER_KEYS = frozenset(AI_PROVIDER_DEFAULTS) - {'embedding'}
+FLAT_PROVIDER_KEYS = frozenset(AI_PROVIDER_DEFAULTS) - {'name', 'embedding'} | {'provider'}
+AI_SHARED_DEFAULTS = {
+    'daily_token_budget': 120000,
+    'monthly_cost_budget': 15.0,
+    'active': DEFAULT_PROVIDER_ID,
+    'web_search': deepcopy(WEB_SEARCH_DEFAULTS),
+}
+AI_DEFAULTS = {
+    # Flat projection of the active endpoint; rebuilt by _normalize_ai on every
+    # validated document, so it can never drift from `providers`.
+    'provider': AI_PROVIDER_DEFAULTS['name'],
+    'base_url': AI_PROVIDER_DEFAULTS['base_url'],
+    'chat_path': AI_PROVIDER_DEFAULTS['chat_path'],
+    'model': AI_PROVIDER_DEFAULTS['model'],
+    'temperature': AI_PROVIDER_DEFAULTS['temperature'],
+    'max_tokens': AI_PROVIDER_DEFAULTS['max_tokens'],
+    'connect_timeout_ms': AI_PROVIDER_DEFAULTS['connect_timeout_ms'],
+    'request_timeout_ms': AI_PROVIDER_DEFAULTS['request_timeout_ms'],
+    'max_retries': AI_PROVIDER_DEFAULTS['max_retries'],
+    'currency': AI_PROVIDER_DEFAULTS['currency'],
+    'input_price_per_million': AI_PROVIDER_DEFAULTS['input_price_per_million'],
+    'output_price_per_million': AI_PROVIDER_DEFAULTS['output_price_per_million'],
+    'vision_model': AI_PROVIDER_DEFAULTS['vision_model'],
+    'thinking': AI_PROVIDER_DEFAULTS['thinking'],
+    'reasoning_effort': AI_PROVIDER_DEFAULTS['reasoning_effort'],
+    'embedding': deepcopy(AI_EMBEDDING_DEFAULTS),
+    'daily_token_budget': AI_SHARED_DEFAULTS['daily_token_budget'],
+    'monthly_cost_budget': AI_SHARED_DEFAULTS['monthly_cost_budget'],
+    'active': AI_SHARED_DEFAULTS['active'],
+    'providers': {DEFAULT_PROVIDER_ID: deepcopy(AI_PROVIDER_DEFAULTS)},
+    'web_search': deepcopy(WEB_SEARCH_DEFAULTS),
 }
 MEMORY_COMPACTION_DEFAULTS = {
     'enabled': False,
@@ -314,8 +370,15 @@ def _hotkey(value):
 def _nested_mapping(value, defaults, label, partial):
     if type(value) is not dict or value.keys() - defaults.keys():
         raise ValidationError(f'{label} contains unsupported fields')
-    if not partial and value.keys() != defaults.keys():
-        raise ValidationError(f'{label} settings are incomplete')
+    if not partial:
+        # A stored sub-group may predate keys added at this level; fill them from
+        # the defaults rather than rejecting a document that is otherwise fine.
+        filled = dict(value)
+        for key, fallback in defaults.items():
+            filled.setdefault(key, deepcopy(fallback))
+        value = filled
+        if value.keys() != defaults.keys():
+            raise ValidationError(f'{label} settings are incomplete')
     return value
 
 
@@ -375,8 +438,23 @@ def _group(name, value, partial):
     defaults = GROUP_DEFAULTS[name]
     if type(value) is not dict or value.keys() - defaults.keys():
         raise ValidationError(f'{name} contains unsupported fields')
-    if not partial and value.keys() != defaults.keys():
-        raise ValidationError(f'{name} settings are incomplete')
+    if not partial:
+        # A stored document may predate keys added inside an existing group (the
+        # v12 `ai` group gained providers/active/web_search/thinking without a
+        # new top-level key). Those are filled from the defaults instead of
+        # rejecting the whole document, which would reset every other setting.
+        filled = dict(value)
+        for key, fallback in defaults.items():
+            filled.setdefault(key, deepcopy(fallback))
+        if name == 'ai' and 'providers' not in value:
+            # A pre-v12 group has no endpoint list; build one from its flat
+            # fields so the document describes a usable single endpoint. The
+            # caller chose not to carry those values over, so this is only a
+            # projection of what v11 validation already produced.
+            filled = {**deepcopy(AI_DEFAULTS), **filled}
+        value = filled
+        if value.keys() != defaults.keys():
+            raise ValidationError(f'{name} settings are incomplete')
     result = {}
     for key, item in value.items():
         if name == 'ai':
@@ -407,10 +485,24 @@ def _group(name, value, partial):
             result[key] = _validate_vision(key, item)
         else:
             result[key] = _boolean(item)
+    if name == 'ai' and not partial:
+        # A complete group is projected, so the stored document can never
+        # describe two different active endpoints. A partial patch keeps only
+        # the keys it carried; `SettingsStore.update` merges and then re-runs
+        # the full validation, which performs the same projection.
+        return _normalize_ai({**deepcopy(AI_DEFAULTS), **result})
     return result
 
 
 def _validate_ai(key, value, partial):
+    if key == 'providers':
+        return _providers(value)
+    if key == 'active':
+        return _string(value, 64, allow_empty=False)
+    if key == 'web_search':
+        return _web_search(value, partial)
+    if key == 'name':
+        return _string(value, 64, allow_empty=False)
     if key == 'provider':
         return _string(value, 64, allow_empty=False)
     if key == 'base_url':
@@ -422,6 +514,12 @@ def _validate_ai(key, value, partial):
         return path
     if key == 'model':
         return _string(value, 200, allow_empty=False)
+    if key == 'vision_model':
+        return _string(value, 200)
+    if key == 'thinking':
+        return _choice(value, THINKING_MODES, 'ai.thinking')
+    if key == 'reasoning_effort':
+        return _choice(value, REASONING_EFFORT_MODES, 'ai.reasoning_effort')
     if key == 'temperature':
         return _number(value, 0.0, 2.0)
     if key == 'max_tokens':
@@ -444,6 +542,154 @@ def _validate_ai(key, value, partial):
     if key == 'embedding':
         return _embedding(value, partial)
     raise ValidationError('unsupported ai setting')
+
+
+def _provider_entry(value, partial):
+    """Validate one endpoint.
+
+    Only the fields the caller supplied are validated here; a patch naming one
+    field must not be filled from the defaults, or a stored model would be
+    replaced by DeepSeek's. `merge_ai_patch` completes the entry with the stored
+    siblings, and `validate_document` then sees a whole entry.
+    """
+    if type(value) is not dict or value.keys() - AI_PROVIDER_DEFAULTS.keys():
+        raise ValidationError('ai provider contains unsupported fields')
+    result = {}
+    for key, item in value.items():
+        if key == 'embedding':
+            result[key] = _embedding(item, True)
+        else:
+            result[key] = _validate_ai(key, item, True)
+    return result
+
+
+def _providers(value):
+    """Validate the endpoint map. Ids are stable, user-invisible strings."""
+    if type(value) is not dict or not value:
+        raise ValidationError('ai.providers must be a non-empty object')
+    if len(value) > 16:
+        raise ValidationError('ai.providers holds at most 16 endpoints')
+    result = {}
+    for provider_id, entry in value.items():
+        if type(provider_id) is not str or not provider_id or len(provider_id) > 64:
+            raise ValidationError('ai.providers ids must be short non-empty strings')
+        result[provider_id] = _provider_entry(entry, False)
+    return result
+
+
+def _merge_providers(current, patch):
+    """Merge a provider patch over the stored entries before validation.
+
+    Without this step a patch naming one field of an existing endpoint would
+    be filled from the *defaults* by `_provider_entry`, silently replacing the
+    user's stored model and options with DeepSeek's.
+    """
+    merged = deepcopy(current) if isinstance(current, dict) else {}
+    for provider_id, entry in (patch or {}).items():
+        if type(entry) is not dict:
+            raise ValidationError('ai provider must be an object')
+        base = deepcopy(merged.get(provider_id)) if isinstance(merged.get(provider_id), dict) else {}
+        base.update(deepcopy(entry))
+        merged[provider_id] = base
+    return merged
+
+
+def _web_search(value, partial):
+    if type(value) is not dict or value.keys() - WEB_SEARCH_DEFAULTS.keys():
+        raise ValidationError('ai.web_search contains unsupported fields')
+    if not partial and value.keys() != WEB_SEARCH_DEFAULTS.keys():
+        raise ValidationError('ai.web_search settings are incomplete')
+    result = {}
+    for key, item in value.items():
+        if key == 'enabled':
+            result[key] = _boolean(item)
+        elif key == 'engine':
+            result[key] = _choice(item, WEB_SEARCH_ENGINES, 'ai.web_search.engine')
+        elif key == 'max_results':
+            result[key] = _integer(item, 1, 10)
+        elif key == 'fetch_pages':
+            result[key] = _boolean(item)
+    return result
+
+
+def _normalize_ai(group):
+    """Keep `providers[active]` and the flat keys describing one endpoint.
+
+    Two write paths exist and both must survive:
+    * the endpoint editor patches `providers` (and maybe `active`);
+    * older callers still patch the flat keys directly (the usage panel test,
+      a pre-v12 client, a hand-edited file).
+
+    Resolving that by making `providers` authoritative and mirroring the flat
+    keys would silently discard a flat-only patch. Instead the flat keys win
+    when they differ *and* the active entry did not change in the same payload,
+    and the entry is then written back so the two shapes can never disagree.
+    """
+    providers = group.get('providers')
+    if not isinstance(providers, dict) or not providers:
+        providers = deepcopy(AI_DEFAULTS['providers'])
+        group['providers'] = providers
+    active = str(group.get('active') or '')
+    if active not in providers:
+        active = next(iter(providers))
+        group['active'] = active
+    entry = providers.get(active)
+    if not isinstance(entry, dict):
+        entry = deepcopy(AI_PROVIDER_DEFAULTS)
+        providers[active] = entry
+    else:
+        # A patch validated a partial entry; complete it so a stored document
+        # always carries the full endpoint shape.
+        for key, fallback in AI_PROVIDER_DEFAULTS.items():
+            entry.setdefault(key, deepcopy(fallback))
+    for key in AI_PROVIDER_KEYS:
+        flat = 'provider' if key == 'name' else key
+        if key in entry:
+            group[flat] = deepcopy(entry[key])
+    group['provider'] = entry.get('name', group.get('provider', ''))
+    return group
+
+
+def merge_ai_patch(current, patch):
+    """Merge one `ai` patch into the stored group and re-project it.
+
+    A patch that touches only flat keys is applied to the active endpoint
+    first, so editing `ai.model` in an older client changes the endpoint the
+    user is actually talking to instead of being overwritten by its stored copy.
+    """
+    merged = deepcopy(current)
+    patch = patch if isinstance(patch, dict) else {}
+    providers_patch = patch.get('providers')
+    touches_entries = isinstance(providers_patch, dict)
+    if touches_entries:
+        providers = merged.get('providers')
+        if not isinstance(providers, dict):
+            providers = {}
+        for provider_id, entry in providers_patch.items():
+            existing = providers.get(provider_id)
+            base = deepcopy(existing) if isinstance(existing, dict) else {}
+            if isinstance(entry, dict):
+                base.update(deepcopy(entry))
+            providers[provider_id] = base
+        merged['providers'] = providers
+    active = str(patch.get('active') or merged.get('active') or '')
+    if active:
+        merged['active'] = active
+    entry = (merged.get('providers') or {}).get(merged.get('active'))
+    # Flat-only edits write into the active entry so the projection keeps them.
+    for key in AI_PROVIDER_KEYS:
+        flat = 'provider' if key == 'name' else key
+        if flat in patch and not (touches_entries and key in providers_patch.get(merged.get('active'), {})):
+            if isinstance(entry, dict) and key != 'embedding':
+                entry[key] = deepcopy(patch[flat])
+    for key, value in patch.items():
+        if key in ('providers', 'active'):
+            continue
+        if key == 'embedding':
+            merged['embedding'] = deepcopy(value)
+        elif value is not None:
+            merged[key] = deepcopy(value)
+    return _normalize_ai(merged)
 
 
 def _validate_memory(key, value, partial):
@@ -697,11 +943,14 @@ V5_TOP_LEVEL_KEYS_WITHOUT_VOICE = V5_TOP_LEVEL_KEYS - {'voice'}
 # v8 adds the hotkeys group; v9 adds expression.tone without changing the
 # top-level shape; v10 adds hotkeys.chat inside the existing group; v11 adds
 # the vision group and behavior.walk_enabled inside the existing group.
+# v12 changes the *shape* of the existing `ai` group (endpoint list + thinking
+# + web search) without adding a top-level key, so v11's shape is the full set.
 V6_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'bubble', 'greeting', 'hotkeys', 'vision'}
 V7_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'hotkeys', 'vision'}
 V8_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
 V9_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
 V10_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
+V11_TOP_LEVEL_KEYS = DEFAULTS.keys()
 
 
 def _chat_default_for(hotkeys):
@@ -828,6 +1077,25 @@ def _upgrade_v10(document):
     return _add_missing_groups(document)
 
 
+def _upgrade_v11(document):
+    """Reshape the `ai` group into the v12 endpoint list.
+
+    The user chose to reconfigure rather than carry the old flat fields over:
+    a v11 document has one endpoint with no notion of thinking, web search or a
+    separate vision model, and silently inventing them would leave a config that
+    looks complete but was never confirmed. The old values are therefore
+    replaced by the defaults; the rest of the document is preserved untouched.
+
+    A v11 `ai` group still validates as a *patch* (its keys are a subset of the
+    v12 ones), so only the whole-group projection is needed here.
+    """
+    migrated = _add_missing_groups(document)
+    ai = migrated.get('ai')
+    if type(ai) is dict:
+        migrated['ai'] = deepcopy(AI_DEFAULTS)
+    return migrated
+
+
 def migrate_document(document):
     """Upgrade a recognized older schema; return (document, migrated)."""
     if type(document) is not dict:
@@ -867,6 +1135,9 @@ def migrate_document(document):
     if (document.get('schema_version') == 10
             and document.keys() == V10_TOP_LEVEL_KEYS):
         return _upgrade_v10(document), True
+    if (document.get('schema_version') == 11
+            and document.keys() == V11_TOP_LEVEL_KEYS):
+        return _upgrade_v11(document), True
     return document, False
 
 
@@ -963,7 +1234,12 @@ class SettingsStore:
         validated = validate_patch(patch)
         merged = deepcopy(self._settings)
         for key, value in validated.items():
-            if key in GROUP_DEFAULTS:
+            if key == 'ai':
+                # `ai` is an endpoint list plus a flat projection, so a plain
+                # deep merge would let either half overwrite the other. The
+                # dedicated merge resolves both write paths into one endpoint.
+                merged[key] = merge_ai_patch(merged.get(key) or {}, value)
+            elif key in GROUP_DEFAULTS:
                 merged[key] = _deep_merge(merged[key], value)
             else:
                 merged[key] = value

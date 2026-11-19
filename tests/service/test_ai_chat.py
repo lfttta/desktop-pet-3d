@@ -886,7 +886,9 @@ def test_ai_key_commands_keep_the_key_out_of_settings(tmp_path):
     store.secrets_store = MemorySecretStore()
     event, payload = dispatch({'type': 'ai.set_key', 'id': 'key',
                                'payload': {'key': FAKE_KEY}}, store)
-    assert (event, payload) == ('result', {'saved': True})
+    # v12 keys are stored per endpoint, so the reply names the endpoint the key
+    # was written for. The key itself still never appears in the response.
+    assert (event, payload) == ('result', {'saved': True, 'provider_id': 'default'})
     assert store.secrets_store.value == FAKE_KEY
     assert 'key' not in store.settings
     assert FAKE_KEY not in (tmp_path / 'settings.json').read_text('utf-8')

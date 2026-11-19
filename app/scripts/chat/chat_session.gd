@@ -18,6 +18,10 @@ signal bubble_received(text: String)
 signal action_requested(action: String)
 ## The reply asked for a short line to be spoken aloud. Empty means silence.
 signal speech_requested(text: String)
+## 深度思考的思维链增量。与正文分开，前端放进可折叠面板。
+signal reasoning_received(text: String)
+## 联网检索等一次性进度提示。
+signal status_received(text: String)
 
 const MAX_TEXT_LENGTH := 8000
 const CHAT_TIMEOUT := 40.0
@@ -161,6 +165,20 @@ func _on_event(id: String, type: String, payload: Dictionary) -> void:
 			return
 		state["buffer"] = str(state.get("buffer", "")) + chunk
 		delta_received.emit(chunk)
+		return
+	if type == "chat.reasoning":
+		var thought := str(payload.get("text", ""))
+		if thought.is_empty():
+			return
+		# Keep the thought separate from the answer buffer: it is display-only
+		# and must never end up in the message text.
+		state["reasoning"] = str(state.get("reasoning", "")) + thought
+		reasoning_received.emit(thought)
+		return
+	if type == "chat.status":
+		var note := str(payload.get("text", "")).strip_edges()
+		if not note.is_empty():
+			status_received.emit(note)
 		return
 	if type == "chat.done":
 		_finish(id, payload)

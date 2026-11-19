@@ -70,7 +70,7 @@ def _write(tmp_path, document):
 
 
 def test_default_document_and_fresh_store_validate(tmp_path):
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
     assert validate_document(deepcopy(DEFAULTS)) == DEFAULTS
     store = SettingsStore(tmp_path)
     assert store.settings == DEFAULTS
@@ -104,8 +104,12 @@ def test_v4_document_migrates_and_fills_desktop_and_cloud_enabled(tmp_path):
     for key in ('character_id', 'persona_id', 'scale', 'screen_id', 'user_name',
                 'placement'):
         assert store.settings[key] == v4[key]
-    assert store.settings['ai']['temperature'] == 0.3
-    assert store.settings['ai']['max_tokens'] == 1200
+    # The v12 migration reshapes the ai group into an endpoint list, so the
+    # pre-v12 flat endpoint is replaced by the defaults (the user chose to
+    # reconfigure). Every other stored group survives unchanged.
+    assert store.settings['ai']['temperature'] == 0.8
+    assert store.settings['ai']['max_tokens'] == 800
+    assert store.settings['ai']['providers'] == DEFAULTS['ai']['providers']
     assert store.settings['memory']['max_injected'] == 7
     assert store.settings['expression']['tone'] == 'godette'
     assert store.settings['expression']['style']['warmth'] == 0.2
@@ -120,7 +124,7 @@ def test_v4_document_migrates_and_fills_desktop_and_cloud_enabled(tmp_path):
     assert SettingsStore(tmp_path).warnings == []
 
 
-def test_v3_document_migrates_to_v11_and_preserves_values(tmp_path):
+def test_v3_document_migrates_to_v12_and_preserves_values(tmp_path):
     v3 = {
         'schema_version': 3, 'character_id': 'godette', 'persona_id': 'godette',
         'scale': 0.75, 'screen_id': 'monitor-2', 'user_name': '小明',
@@ -152,7 +156,8 @@ def test_v3_document_migrates_to_v11_and_preserves_values(tmp_path):
     store = SettingsStore(tmp_path)
     assert store.settings['schema_version'] == SCHEMA_VERSION
     assert store.settings['scale'] == 0.75
-    assert store.settings['ai']['temperature'] == 0.3
+    assert store.settings['ai']['temperature'] == 0.8
+    assert store.settings['ai']['providers'] == DEFAULTS['ai']['providers']
     assert store.settings['ai']['embedding'] == AI_EMBEDDING_DEFAULTS
     assert store.settings['memory']['max_injected'] == 7
     assert store.settings['memory']['compaction'] == MEMORY_COMPACTION_DEFAULTS
@@ -197,7 +202,7 @@ def _v5_document(with_voice=True):
 
 
 @pytest.mark.parametrize('with_voice', [True, False])
-def test_v5_document_migrates_to_v11_and_fills_new_keys(tmp_path, with_voice):
+def test_v5_document_migrates_to_v12_and_fills_new_keys(tmp_path, with_voice):
     v5 = _v5_document(with_voice)
     if with_voice:
         v5['voice'] = {'enabled': False, 'voice': 'zh-CN-XiaoxiaoNeural',
@@ -216,7 +221,9 @@ def test_v5_document_migrates_to_v11_and_fills_new_keys(tmp_path, with_voice):
     # Everything the v5 file already stored survives the migration.
     assert store.settings['scale'] == 0.8
     assert store.settings['user_name'] == '阿明'
-    assert store.settings['ai']['temperature'] == 0.25
+    # v12 replaces the flat ai endpoint with the default endpoint list.
+    assert store.settings['ai']['temperature'] == 0.8
+    assert store.settings['ai']['providers'] == DEFAULTS['ai']['providers']
     assert store.settings['autonomy']['enabled'] is True
     assert store.settings['autonomy']['quiet_start'] == '21:30'
     assert store.settings['autonomy']['max_per_hour'] == 4
@@ -362,9 +369,12 @@ def test_behavior_and_vision_round_trip(tmp_path):
                    'max_dimension': 640, 'proactive_interval_seconds': 600},
     })
     assert saved['behavior']['walk_enabled'] is False
-    assert saved['vision'] == {'enabled': True, 'model': 'vision-small',
-                              'max_dimension': 640,
-                              'proactive_interval_seconds': 600}
+    # A partial vision patch keeps the four keys it named and fills the policy
+    # keys from the defaults; the merged document is what gets stored.
+    expected = dict(VISION_DEFAULTS)
+    expected.update({'enabled': True, 'model': 'vision-small',
+                     'max_dimension': 640, 'proactive_interval_seconds': 600})
+    assert saved['vision'] == expected
     assert SettingsStore(tmp_path).settings == saved
 
 

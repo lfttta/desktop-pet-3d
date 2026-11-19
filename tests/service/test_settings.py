@@ -155,7 +155,7 @@ def test_defaults_include_every_group_up_to_the_current_schema():
                                   MEMORY_ARCHIVE_DEFAULTS,
                                   MEMORY_COMPACTION_DEFAULTS, PERFORMANCE_DEFAULTS,
                                   SCHEMA_VERSION, VISION_DEFAULTS)
-    assert SCHEMA_VERSION == 11
+    assert SCHEMA_VERSION == 12
     assert DEFAULTS['schema_version'] == SCHEMA_VERSION
     assert DEFAULTS['memory']['compaction'] == {
         'enabled': False, 'model_compress': False, 'daily_limit': 20,
@@ -194,9 +194,9 @@ def test_defaults_include_every_group_up_to_the_current_schema():
     assert EXPRESSION_TONES == ('godette', 'sharp', 'clingy', 'tool', 'custom')
 
 
-def test_v3_document_migrates_to_v11_and_preserves_values(tmp_path):
+def test_v3_document_migrates_to_v12_and_preserves_values(tmp_path):
     from service.settings import (AI_EMBEDDING_DEFAULTS, BEHAVIOR_DEFAULTS,
-                                  DESKTOP_DEFAULTS, GROWTH_DEFAULTS, HOTKEYS_DEFAULTS,
+                                  DEFAULTS, DESKTOP_DEFAULTS, GROWTH_DEFAULTS, HOTKEYS_DEFAULTS,
                                   MEMORY_ARCHIVE_DEFAULTS, MEMORY_COMPACTION_DEFAULTS,
                                   PERFORMANCE_DEFAULTS, SCHEMA_VERSION,
                                   VISION_DEFAULTS, SettingsStore)
@@ -233,8 +233,14 @@ def test_v3_document_migrates_to_v11_and_preserves_values(tmp_path):
     for key in ('character_id', 'persona_id', 'scale', 'screen_id', 'user_name',
                 'placement'):
         assert store.settings[key] == v3[key]
-    assert store.settings['ai']['temperature'] == 0.3
-    assert store.settings['ai']['max_tokens'] == 1200
+    # Schema v12 reshapes the `ai` group into an endpoint list. The user chose
+    # to reconfigure rather than carry the old flat endpoint over, so the group
+    # comes back as the default single endpoint; every other group is preserved.
+    assert store.settings['ai']['temperature'] == 0.8
+    assert store.settings['ai']['max_tokens'] == 800
+    assert store.settings['ai']['providers'] == DEFAULTS['ai']['providers']
+    assert store.settings['ai']['active'] == DEFAULTS['ai']['active']
+    assert store.settings['ai']['web_search'] == DEFAULTS['ai']['web_search']
     assert store.settings['ai']['embedding'] == AI_EMBEDDING_DEFAULTS
     assert store.settings['memory']['enabled'] is False
     assert store.settings['memory']['max_injected'] == 7

@@ -12,6 +12,8 @@ const GrowthPanel = preload("res://scripts/ui/growth_panel.gd")
 const UsagePanel = preload("res://scripts/ui/usage_panel.gd")
 const Autostart = preload("res://scripts/platform/autostart.gd")
 const Hotkeys = preload("res://scripts/platform/hotkeys.gd")
+# The flat `ai` keys the service projects from the active endpoint, plus the
+# shared budget fields that belong to the group rather than to one endpoint.
 const AI_DEFAULTS := {
 	"provider": "deepseek",
 	"base_url": "https://api.deepseek.com",
@@ -28,6 +30,54 @@ const AI_DEFAULTS := {
 	"input_price_per_million": 0.0,
 	"output_price_per_million": 0.0,
 }
+# Defaults mirror service/settings.py AI_PROVIDER_DEFAULTS. One endpoint is the
+# unit the user edits; the service keeps several and projects the active one
+# onto the flat `ai` keys every consumer reads.
+const AI_PROVIDER_DEFAULTS := {
+	"name": "deepseek",
+	"base_url": "https://api.deepseek.com",
+	"chat_path": "/v1/chat/completions",
+	"model": "deepseek-chat",
+	"temperature": 0.8,
+	"max_tokens": 800,
+	"connect_timeout_ms": 5000,
+	"request_timeout_ms": 30000,
+	"max_retries": 1,
+	"currency": "USD",
+	"input_price_per_million": 0.0,
+	"output_price_per_million": 0.0,
+	"vision_model": "",
+	"thinking": "auto",
+	"reasoning_effort": "high",
+}
+# Mirrors service/settings.py THINKING_MODES / REASONING_EFFORT_MODES, plus the
+# labels the user sees. `auto` sends no thinking parameter at all.
+const THINKING_CHOICES := {
+	"auto": "跟随模型默认",
+	"enabled": "开启",
+	"disabled": "关闭",
+}
+const REASONING_EFFORT_CHOICES := {
+	"low": "低",
+	"high": "高",
+	"max": "最高",
+}
+# Mirrors service/settings.py WEB_SEARCH_ENGINES. The first two need no key.
+const WEB_SEARCH_ENGINES := {
+	"baidu": "百度（免 Key）",
+	"duckduckgo": "DuckDuckGo（免 Key）",
+	"bocha": "博查（需 Key）",
+	"tavily": "Tavily（需 Key）",
+}
+const WEB_SEARCH_DEFAULTS := {
+	"enabled": false,
+	"engine": "baidu",
+	"max_results": 5,
+	"fetch_pages": false,
+}
+# The schema version that introduced the endpoint list. Sending the v12 keys to
+# an older service rejects the whole patch, so the AI page gates on it.
+const AI_ENDPOINTS_SCHEMA := 12
 const PRIVACY_DEFAULTS := {
 	"log_prompts": false,
 }
@@ -178,6 +228,11 @@ const VISION_DEFAULTS := {
 	"model": "",
 	"max_dimension": 1280,
 	"proactive_interval_seconds": 1800,
+	"min_seconds_between": 300,
+	"max_per_day": 12,
+	"change_threshold": 0.02,
+	"quiet_start": "23:00",
+	"quiet_end": "08:00",
 }
 # spin boxes must cover the full service ranges or a saved value is silently
 # clamped on the way back: service/settings.py allows max_dimension 64..7680 and
@@ -186,6 +241,10 @@ const VISION_MAX_DIMENSION_MIN := 64
 const VISION_MAX_DIMENSION_MAX := 7680
 const VISION_INTERVAL_MIN := 60
 const VISION_INTERVAL_MAX := 86400
+const VISION_MIN_GAP_MIN := 30
+const VISION_MIN_GAP_MAX := 3600
+const VISION_MAX_PER_DAY_MIN := 0
+const VISION_MAX_PER_DAY_MAX := 96
 # The service hands `vision.model` to the provider as-is; an empty value means
 # "use ai.model", which is why the placeholder names the chat model instead.
 const VISION_MODEL_MAX_CHARS := 200
@@ -205,6 +264,16 @@ var ai_key_button: Button
 var ai_clear_key_button: Button
 var ai_test_button: Button
 var ai_key_status: Label
+var ai_endpoint_select: OptionButton
+var ai_endpoint_add: Button
+var ai_endpoint_remove: Button
+var ai_vision_model: LineEdit
+var ai_thinking: OptionButton
+var ai_reasoning_effort: OptionButton
+var web_search_enabled: CheckButton
+var web_search_engine: OptionButton
+var web_search_results: SpinBox
+var web_search_fetch: CheckButton
 var ai_temperature: HSlider
 var ai_temperature_value: Label
 var ai_connect_timeout: SpinBox
@@ -283,6 +352,10 @@ var vision_enabled: CheckButton
 var vision_model: LineEdit
 var vision_max_dimension: SpinBox
 var vision_interval: SpinBox
+var vision_min_gap: SpinBox
+var vision_max_per_day: SpinBox
+var vision_quiet_start: LineEdit
+var vision_quiet_end: LineEdit
 var vision_status: Label
 var _service
 var _requests := {}
@@ -308,7 +381,20 @@ var _voice_volume := int(VOICE_DEFAULTS.volume)
 # Settings schema the connected service reported. The desktop group and
 # autonomy.cloud_enabled only exist from schema v5; an older service rejects
 # the whole patch when it sees them.
+# Settings schema the connected service reported. The desktop group and
+# autonomy.cloud_enabled only exist from schema v5; an older service rejects
+# the whole patch when it sees them.
 var _schema_version := 0
+# The settings document the page was last populated with. The endpoint dropdown
+# reads it to present each endpoint's name and model without another round trip.
+var _settings_document: Dictionary = {}
+# Endpoints added in this editing session, keyed by their new id. They are sent
+# with the patch on save rather than immediately, so abandoning the window leaves
+# the stored document untouched.
+var _pending_endpoints: Dictionary = {}
+# Endpoint ids removed in this session. The patch teaches the service about them
+# by omission: `providers` sent on save is the merged remaining set.
+var _pending_removals: Dictionary = {}
 # True when the previous service status was not ready, so a reconnect must
 # re-query the desktop state instead of keeping the "not connected" label.
 var _was_disconnected := true
@@ -440,6 +526,23 @@ func _build_basic_page() -> void:
 
 func _build_ai_page() -> void:
 	var page := _page("AI", "AiPage")
+	_section(page, "API 列表")
+	var endpoint_row := HBoxContainer.new()
+	ai_endpoint_select = OptionButton.new()
+	ai_endpoint_select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ai_endpoint_select.item_selected.connect(_on_endpoint_selected)
+	endpoint_row.add_child(ai_endpoint_select)
+	ai_endpoint_add = Button.new()
+	ai_endpoint_add.text = "新建"
+	ai_endpoint_add.tooltip_text = "复制当前 API 另存为一个新端点"
+	ai_endpoint_add.pressed.connect(_on_endpoint_add)
+	endpoint_row.add_child(ai_endpoint_add)
+	ai_endpoint_remove = Button.new()
+	ai_endpoint_remove.text = "删除"
+	ai_endpoint_remove.tooltip_text = "至少保留一个 API"
+	ai_endpoint_remove.pressed.connect(_on_endpoint_remove)
+	endpoint_row.add_child(ai_endpoint_remove)
+	row_with_label(page, "当前 API", endpoint_row)
 	ai_provider = LineEdit.new()
 	ai_provider.max_length = 64
 	ai_provider.placeholder_text = "deepseek"
@@ -454,6 +557,10 @@ func _build_ai_page() -> void:
 	ai_model = LineEdit.new()
 	ai_model.max_length = 200
 	_row(page, "模型", ai_model)
+	ai_vision_model = LineEdit.new()
+	ai_vision_model.max_length = 200
+	ai_vision_model.placeholder_text = "留空则用上面的模型"
+	_row(page, "识图模型", ai_vision_model)
 	var key_row := HBoxContainer.new()
 	ai_key = LineEdit.new()
 	ai_key.secret = true
@@ -494,6 +601,33 @@ func _build_ai_page() -> void:
 	_row(page, "单次回复上限（tokens）", ai_max_tokens)
 	ai_max_retries = _spin(0, 10, 1)
 	_row(page, "失败重试次数", ai_max_retries)
+	_section(page, "深度思考")
+	ai_thinking = OptionButton.new()
+	for value in THINKING_CHOICES.keys():
+		ai_thinking.add_item(THINKING_CHOICES[value])
+		ai_thinking.set_item_metadata(ai_thinking.item_count - 1, value)
+	ai_thinking.item_selected.connect(func(_index: int): _refresh_thinking_controls())
+	_row(page, "思考模式", ai_thinking)
+	ai_reasoning_effort = OptionButton.new()
+	for value in REASONING_EFFORT_CHOICES.keys():
+		ai_reasoning_effort.add_item(REASONING_EFFORT_CHOICES[value])
+		ai_reasoning_effort.set_item_metadata(ai_reasoning_effort.item_count - 1, value)
+	_row(page, "思考强度", ai_reasoning_effort)
+	_section(page, "联网搜索")
+	web_search_enabled = CheckButton.new()
+	web_search_enabled.text = "回答前先联网查资料"
+	web_search_enabled.toggled.connect(func(_on: bool): _refresh_web_search_controls())
+	_row(page, "联网", web_search_enabled)
+	web_search_engine = OptionButton.new()
+	for value in WEB_SEARCH_ENGINES.keys():
+		web_search_engine.add_item(WEB_SEARCH_ENGINES[value])
+		web_search_engine.set_item_metadata(web_search_engine.item_count - 1, value)
+	_row(page, "搜索引擎", web_search_engine)
+	web_search_results = _spin(1, 10, 1)
+	_row(page, "每条结果数", web_search_results)
+	web_search_fetch = CheckButton.new()
+	web_search_fetch.text = "读取网页正文（更准，更慢）"
+	_row(page, "抓正文", web_search_fetch)
 	_section(page, "计费")
 	ai_currency = LineEdit.new()
 	ai_currency.max_length = 3
@@ -657,6 +791,18 @@ func _build_autonomy_page() -> void:
 	_row(page, "截图最长边（像素）", vision_max_dimension)
 	vision_interval = _spin(VISION_INTERVAL_MIN, VISION_INTERVAL_MAX, 60)
 	_row(page, "主动识屏间隔（秒）", vision_interval)
+	vision_min_gap = _spin(VISION_MIN_GAP_MIN, VISION_MIN_GAP_MAX, 30)
+	_row(page, "两次识屏最小间隔（秒）", vision_min_gap)
+	vision_max_per_day = _spin(VISION_MAX_PER_DAY_MIN, VISION_MAX_PER_DAY_MAX, 1)
+	_row(page, "每天最多几次", vision_max_per_day)
+	vision_quiet_start = LineEdit.new()
+	vision_quiet_start.max_length = 5
+	vision_quiet_start.placeholder_text = "HH:MM"
+	_row(page, "识屏安静开始", vision_quiet_start)
+	vision_quiet_end = LineEdit.new()
+	vision_quiet_end.max_length = 5
+	vision_quiet_end.placeholder_text = "HH:MM"
+	_row(page, "识屏安静结束", vision_quiet_end)
 	vision_status = Label.new()
 	vision_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	vision_status.text = "识屏未接入。"
@@ -796,21 +942,23 @@ func populate(settings: Dictionary) -> void:
 	size_slider.value = float(settings.get("scale", 1))
 	size_value.text = "%d%%" % roundi(size_slider.value * 100)
 	var ai := _group(settings, "ai")
-	ai_provider.text = str(ai.get("provider", AI_DEFAULTS.provider))
-	ai_base_url.text = str(ai.get("base_url", AI_DEFAULTS.base_url))
-	ai_chat_path.text = str(ai.get("chat_path", AI_DEFAULTS.chat_path))
-	ai_model.text = str(ai.get("model", AI_DEFAULTS.model))
-	ai_temperature.value = clampf(float(ai.get("temperature", AI_DEFAULTS.temperature)), 0.0, 2.0)
-	ai_temperature_value.text = "%.2f" % ai_temperature.value
-	ai_connect_timeout.value = float(ai.get("connect_timeout_ms", AI_DEFAULTS.connect_timeout_ms))
-	ai_request_timeout.value = float(ai.get("request_timeout_ms", AI_DEFAULTS.request_timeout_ms))
+	_settings_document = settings.duplicate(true)
+	_pending_endpoints.clear()
+	_pending_removals.clear()
 	ai_daily_tokens.value = float(ai.get("daily_token_budget", AI_DEFAULTS.daily_token_budget))
 	ai_monthly_budget.value = float(ai.get("monthly_cost_budget", AI_DEFAULTS.monthly_cost_budget))
-	ai_max_tokens.value = float(ai.get("max_tokens", AI_DEFAULTS.max_tokens))
-	ai_max_retries.value = float(ai.get("max_retries", AI_DEFAULTS.max_retries))
-	ai_currency.text = str(ai.get("currency", AI_DEFAULTS.currency))
-	ai_input_price.value = float(ai.get("input_price_per_million", AI_DEFAULTS.input_price_per_million))
-	ai_output_price.value = float(ai.get("output_price_per_million", AI_DEFAULTS.output_price_per_million))
+	# The endpoint dropdown rebuilds from the document, then the per-endpoint
+	# fields come from whichever entry ends up selected.
+	var ids := _endpoint_ids(ai)
+	_rebuild_endpoint_select(ids, str(ai.get("active", ids[0])))
+	_load_endpoint_fields()
+	_refresh_endpoint_buttons()
+	var web_search := _group(ai, "web_search")
+	web_search_enabled.button_pressed = bool(web_search.get("enabled", WEB_SEARCH_DEFAULTS.enabled))
+	_select_metadata(web_search_engine, str(web_search.get("engine", WEB_SEARCH_DEFAULTS.engine)))
+	web_search_results.value = clampf(float(web_search.get("max_results", WEB_SEARCH_DEFAULTS.max_results)), 1, 10)
+	web_search_fetch.button_pressed = bool(web_search.get("fetch_pages", WEB_SEARCH_DEFAULTS.fetch_pages))
+	_refresh_web_search_controls()
 	var privacy := _group(settings, "privacy")
 	privacy_log_prompts.button_pressed = bool(privacy.get("log_prompts", PRIVACY_DEFAULTS.log_prompts))
 	var voice := _group(settings, "voice")
@@ -902,15 +1050,295 @@ func populate(settings: Dictionary) -> void:
 		float(VISION_MAX_DIMENSION_MIN), float(VISION_MAX_DIMENSION_MAX))
 	vision_interval.value = clampf(float(vision.get("proactive_interval_seconds", VISION_DEFAULTS.proactive_interval_seconds)),
 		float(VISION_INTERVAL_MIN), float(VISION_INTERVAL_MAX))
+	vision_min_gap.value = clampf(float(vision.get("min_seconds_between", VISION_DEFAULTS.min_seconds_between)),
+		float(VISION_MIN_GAP_MIN), float(VISION_MIN_GAP_MAX))
+	vision_max_per_day.value = clampf(float(vision.get("max_per_day", VISION_DEFAULTS.max_per_day)),
+		float(VISION_MAX_PER_DAY_MIN), float(VISION_MAX_PER_DAY_MAX))
+	vision_quiet_start.text = str(vision.get("quiet_start", VISION_DEFAULTS.quiet_start))
+	vision_quiet_end.text = str(vision.get("quiet_end", VISION_DEFAULTS.quiet_end))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
+
+## The `ai` patch. From schema v12 the group carries an endpoint list, and the
+## controls edit the selected entry; the flat keys are still sent so a service
+## that ignores `providers` keeps working, and the service projects them back.
+##
+## A pre-v12 service rejects the whole patch if it sees `providers`/`active`/
+## `web_search`, so those keys are gated on the schema version.
+func _ai_patch() -> Dictionary:
+	var patch := {
+		"provider": ai_provider.text.strip_edges(),
+		"base_url": ai_base_url.text.strip_edges(),
+		"chat_path": ai_chat_path.text.strip_edges(),
+		"model": ai_model.text.strip_edges(),
+		"temperature": ai_temperature.value,
+		"connect_timeout_ms": int(ai_connect_timeout.value),
+		"request_timeout_ms": int(ai_request_timeout.value),
+		"daily_token_budget": int(ai_daily_tokens.value),
+		"monthly_cost_budget": ai_monthly_budget.value,
+		"max_tokens": int(ai_max_tokens.value),
+		"max_retries": int(ai_max_retries.value),
+		"currency": ai_currency.text.strip_edges().to_upper(),
+		"input_price_per_million": ai_input_price.value,
+		"output_price_per_million": ai_output_price.value,
+		"embedding": {
+			"enabled": embedding_enabled.button_pressed,
+			"model": embedding_model.text.strip_edges(),
+			"dimensions": int(embedding_dimensions.value),
+		},
+	}
+	if _schema_version < AI_ENDPOINTS_SCHEMA:
+		return patch
+	# The endpoint the controls belong to takes the edited fields; every other
+	# stored endpoint travels back unchanged so a save never drops one.
+	var selected := _endpoint_id()
+	var providers := {}
+	for provider_id in _endpoint_ids(_group(_settings_document, "ai")):
+		if _pending_removals.has(str(provider_id)):
+			continue
+		providers[str(provider_id)] = _endpoint_entry(str(provider_id)).duplicate(true)
+	for provider_id in _pending_endpoints.keys():
+		providers[str(provider_id)] = (_pending_endpoints[provider_id] as Dictionary).duplicate(true)
+	providers[selected] = _edited_endpoint_entry()
+	patch["providers"] = providers
+	# A removed active endpoint must not stay selected; fall back to a remaining
+	# one so the service never receives an `active` it cannot resolve.
+	if not providers.has(selected):
+		selected = str((providers.keys())[0]) if not providers.is_empty() else "default"
+	patch["active"] = selected
+	patch["vision_model"] = ai_vision_model.text.strip_edges()
+	patch["thinking"] = _metadata_value(ai_thinking, AI_PROVIDER_DEFAULTS.thinking)
+	patch["reasoning_effort"] = _metadata_value(ai_reasoning_effort, AI_PROVIDER_DEFAULTS.reasoning_effort)
+	patch["web_search"] = {
+		"enabled": web_search_enabled.button_pressed,
+		"engine": _metadata_value(web_search_engine, WEB_SEARCH_DEFAULTS.engine),
+		"max_results": int(web_search_results.value),
+		"fetch_pages": web_search_fetch.button_pressed,
+	}
+	return patch
+
+
+## One endpoint built from the AI page controls. Used for the selected entry in
+## `providers` and for the per-endpoint key commands.
+func _edited_endpoint_entry() -> Dictionary:
+	return {
+		"name": ai_provider.text.strip_edges(),
+		"base_url": ai_base_url.text.strip_edges(),
+		"chat_path": ai_chat_path.text.strip_edges(),
+		"model": ai_model.text.strip_edges(),
+		"vision_model": ai_vision_model.text.strip_edges(),
+		"temperature": ai_temperature.value,
+		"max_tokens": int(ai_max_tokens.value),
+		"connect_timeout_ms": int(ai_connect_timeout.value),
+		"request_timeout_ms": int(ai_request_timeout.value),
+		"max_retries": int(ai_max_retries.value),
+		"currency": ai_currency.text.strip_edges().to_upper(),
+		"input_price_per_million": ai_input_price.value,
+		"output_price_per_million": ai_output_price.value,
+		"thinking": _metadata_value(ai_thinking, AI_PROVIDER_DEFAULTS.thinking),
+		"reasoning_effort": _metadata_value(ai_reasoning_effort, AI_PROVIDER_DEFAULTS.reasoning_effort),
+		"embedding": {
+			"enabled": embedding_enabled.button_pressed,
+			"model": embedding_model.text.strip_edges(),
+			"dimensions": int(embedding_dimensions.value),
+		},
+	}
 
 func _group(settings: Dictionary, name: String) -> Dictionary:
 	var value: Variant = settings.get(name, {})
 	if value is Dictionary:
 		return value
 	return {}
+
+
+## The endpoint ids the page currently shows: the stored ones minus pending
+## removals, plus the ones added in this session. A pre-v12 document carries no
+## list, so one synthetic id keeps the page usable.
+func _endpoint_ids(_ai: Dictionary = {}) -> Array:
+	var ai := _group(_settings_document, "ai")
+	var providers: Variant = ai.get("providers")
+	var ids: Array = []
+	if providers is Dictionary:
+		for key in (providers as Dictionary).keys():
+			ids.append(str(key))
+	else:
+		ids.append("default")
+	var result: Array = []
+	for provider_id in ids:
+		if not _pending_removals.has(str(provider_id)):
+			result.append(str(provider_id))
+	for provider_id in _pending_endpoints.keys():
+		result.append(str(provider_id))
+	result.sort()
+	if result.is_empty():
+		result.append("default")
+	return result
+
+
+func _endpoint_id() -> String:
+	var index := ai_endpoint_select.selected
+	if index < 0:
+		return "default"
+	var value: Variant = ai_endpoint_select.get_item_metadata(index)
+	return str(value) if value != null else "default"
+
+
+## Rebuilds the dropdown from the stored endpoint ids and selects `active_id`.
+## Emits no `item_selected`, so populating never looks like a user switch.
+func _rebuild_endpoint_select(ids: Array, active_id: String) -> void:
+	ai_endpoint_select.clear()
+	for provider_id in ids:
+		var entry: Dictionary = _endpoint_entry(provider_id)
+		var label := str(entry.get("name", provider_id))
+		ai_endpoint_select.add_item("%s（%s）" % [label, str(entry.get("model", ""))])
+		ai_endpoint_select.set_item_metadata(ai_endpoint_select.item_count - 1,
+			str(provider_id))
+	for index in range(ai_endpoint_select.item_count):
+		if str(ai_endpoint_select.get_item_metadata(index)) == active_id:
+			ai_endpoint_select.select(index)
+			return
+	if ai_endpoint_select.item_count > 0:
+		ai_endpoint_select.select(0)
+
+
+func _endpoint_entry(provider_id: String) -> Dictionary:
+	var ai := _group(_settings_document, "ai")
+	var providers: Variant = ai.get("providers")
+	if providers is Dictionary and (providers as Dictionary).get(provider_id) is Dictionary:
+		return (providers as Dictionary)[provider_id]
+	# A pre-v12 document has one flat endpoint; present it under the default id.
+	var entry: Dictionary = AI_PROVIDER_DEFAULTS.duplicate(true)
+	for key in AI_PROVIDER_DEFAULTS.keys():
+		var flat: String = "provider" if str(key) == "name" else str(key)
+		if ai.has(flat):
+			entry[str(key)] = ai[flat]
+	return entry
+
+
+## Loads the selected endpoint's fields into the AI page controls.
+func _load_endpoint_fields() -> void:
+	if ai_endpoint_select == null:
+		return
+	var entry := _endpoint_entry(_endpoint_id())
+	ai_provider.text = str(entry.get("name", AI_PROVIDER_DEFAULTS.name))
+	ai_base_url.text = str(entry.get("base_url", AI_PROVIDER_DEFAULTS.base_url))
+	ai_chat_path.text = str(entry.get("chat_path", AI_PROVIDER_DEFAULTS.chat_path))
+	ai_model.text = str(entry.get("model", AI_PROVIDER_DEFAULTS.model))
+	ai_vision_model.text = str(entry.get("vision_model", ""))
+	ai_temperature.value = clampf(float(entry.get("temperature", AI_PROVIDER_DEFAULTS.temperature)), 0.0, 2.0)
+	ai_connect_timeout.value = float(entry.get("connect_timeout_ms", AI_PROVIDER_DEFAULTS.connect_timeout_ms))
+	ai_request_timeout.value = float(entry.get("request_timeout_ms", AI_PROVIDER_DEFAULTS.request_timeout_ms))
+	ai_max_tokens.value = float(entry.get("max_tokens", AI_PROVIDER_DEFAULTS.max_tokens))
+	ai_max_retries.value = float(entry.get("max_retries", AI_PROVIDER_DEFAULTS.max_retries))
+	ai_currency.text = str(entry.get("currency", AI_PROVIDER_DEFAULTS.currency))
+	ai_input_price.value = float(entry.get("input_price_per_million", AI_PROVIDER_DEFAULTS.input_price_per_million))
+	ai_output_price.value = float(entry.get("output_price_per_million", AI_PROVIDER_DEFAULTS.output_price_per_million))
+	_select_metadata(ai_thinking, str(entry.get("thinking", AI_PROVIDER_DEFAULTS.thinking)))
+	_select_metadata(ai_reasoning_effort, str(entry.get("reasoning_effort", AI_PROVIDER_DEFAULTS.reasoning_effort)))
+	_refresh_thinking_controls()
+
+
+## Selects the option whose metadata equals `value`, else the first one.
+func _select_metadata(button: OptionButton, value: String) -> void:
+	for index in range(button.item_count):
+		if str(button.get_item_metadata(index)) == value:
+			button.select(index)
+			return
+	if button.item_count > 0:
+		button.select(0)
+
+
+func _metadata_value(button: OptionButton, fallback: String) -> String:
+	var index := button.selected
+	if index < 0:
+		return fallback
+	var value: Variant = button.get_item_metadata(index)
+	return str(value) if value != null else fallback
+
+
+## Thinking strength only matters while thinking is on; hiding the row keeps the
+## page honest about which combinations the service actually honours.
+func _refresh_thinking_controls() -> void:
+	if ai_reasoning_effort == null or ai_thinking == null:
+		return
+	var mode := _metadata_value(ai_thinking, "auto")
+	ai_reasoning_effort.visible = mode == "enabled"
+	ai_reasoning_effort.get_parent().visible = ai_reasoning_effort.visible
+
+
+func _refresh_web_search_controls() -> void:
+	if web_search_engine == null:
+		return
+	var on := web_search_enabled.button_pressed
+	web_search_engine.disabled = not on
+	web_search_results.editable = on
+	web_search_fetch.disabled = not on
+
+
+func _on_endpoint_selected(_index: int) -> void:
+	_load_endpoint_fields()
+	_refresh_endpoint_buttons()
+
+
+## Adds a copy of the current endpoint under a fresh id and selects it. Nothing
+## is sent to the service until the user saves, so a mis-click costs nothing.
+func _on_endpoint_add() -> void:
+	if ai_endpoint_select == null:
+		return
+	if ai_endpoint_select.item_count >= 16:
+		show_message("最多 16 个 API。", true)
+		return
+	var ids := _endpoint_ids()
+	var next_id := _next_endpoint_id(ids)
+	var entry := _endpoint_entry(_endpoint_id()).duplicate(true)
+	entry["name"] = str(entry.get("name", "deepseek")) + "-" + str(next_id)
+	_pending_endpoints[next_id] = entry
+	_rebuild_endpoint_select(_endpoint_ids(), next_id)
+	_load_endpoint_fields()
+	_refresh_endpoint_buttons()
+	show_message("已新建 API「%s」，保存后生效。" % entry["name"])
+
+
+## Removes the selected endpoint from the pending set. The service keeps at
+## least one endpoint, so the last one cannot be deleted.
+func _on_endpoint_remove() -> void:
+	if ai_endpoint_select == null:
+		return
+	var ids := _endpoint_ids()
+	if ids.size() <= 1:
+		show_message("至少要保留一个 API。", true)
+		return
+	var target := _endpoint_id()
+	_pending_removals[target] = true
+	_pending_endpoints.erase(target)
+	var remaining := _endpoint_ids()
+	if remaining.is_empty():
+		show_message("至少要保留一个 API。", true)
+		return
+	_rebuild_endpoint_select(remaining, str(remaining[0]))
+	_load_endpoint_fields()
+	_refresh_endpoint_buttons()
+	show_message("已删除当前 API，保存后生效。")
+
+
+func _refresh_endpoint_buttons() -> void:
+	if ai_endpoint_remove == null:
+		return
+	var ids := _endpoint_ids(_group(_settings_document, "ai"))
+	ai_endpoint_remove.disabled = ids.size() <= 1
+
+
+## A short unused endpoint id. The service treats it as an opaque key, so it only
+## has to be stable and unique within the document.
+func _next_endpoint_id(existing: Array) -> String:
+	var index := existing.size() + 1
+	while true:
+		var candidate := "api-" + str(index)
+		if not existing.has(candidate):
+			return candidate
+		index += 1
+	return "api-" + str(existing.size() + 1)
 
 func _save() -> void:
 	var quiet_start := quiet_start_input.text.strip_edges()
@@ -921,27 +1349,7 @@ func _save() -> void:
 	var patch := {
 		"user_name": name_input.text,
 		"scale": size_slider.value,
-		"ai": {
-			"provider": ai_provider.text.strip_edges(),
-			"base_url": ai_base_url.text.strip_edges(),
-			"chat_path": ai_chat_path.text.strip_edges(),
-			"model": ai_model.text.strip_edges(),
-			"temperature": ai_temperature.value,
-			"connect_timeout_ms": int(ai_connect_timeout.value),
-			"request_timeout_ms": int(ai_request_timeout.value),
-			"daily_token_budget": int(ai_daily_tokens.value),
-			"monthly_cost_budget": ai_monthly_budget.value,
-			"max_tokens": int(ai_max_tokens.value),
-			"max_retries": int(ai_max_retries.value),
-			"currency": ai_currency.text.strip_edges().to_upper(),
-			"input_price_per_million": ai_input_price.value,
-			"output_price_per_million": ai_output_price.value,
-			"embedding": {
-				"enabled": embedding_enabled.button_pressed,
-				"model": embedding_model.text.strip_edges(),
-				"dimensions": int(embedding_dimensions.value),
-			},
-		},
+		"ai": _ai_patch(),
 		"memory": {
 			"enabled": memory_enabled.button_pressed,
 			"auto_capture": memory_auto_capture.button_pressed,
@@ -1006,6 +1414,10 @@ func _save() -> void:
 			"model": vision_model.text.strip_edges(),
 			"max_dimension": int(vision_max_dimension.value),
 			"proactive_interval_seconds": int(vision_interval.value),
+			"min_seconds_between": int(vision_min_gap.value),
+			"max_per_day": int(vision_max_per_day.value),
+			"quiet_start": vision_quiet_start.text.strip_edges(),
+			"quiet_end": vision_quiet_end.text.strip_edges(),
 		}
 	# bubble/greeting are schema v7 groups; an older service rejects the whole
 	# patch when it sees keys it does not know.
@@ -1171,14 +1583,22 @@ func _save_key() -> void:
 	if key.is_empty():
 		show_message("请输入 API Key。", true)
 		return
-	var id := _send("ai.set_key", {"key": key}, 10.0)
+	# From v12 a key belongs to one endpoint, so the command names the selected
+	# one; an older service ignores the extra field and keeps a single key.
+	var payload := {"key": key}
+	if _schema_version >= AI_ENDPOINTS_SCHEMA:
+		payload["provider_id"] = _endpoint_id()
+	var id := _send("ai.set_key", payload, 10.0)
 	if id.is_empty():
 		return
 	ai_key.clear()
 	ai_key_status.text = "正在保存密钥…"
 
 func _clear_key() -> void:
-	_send("ai.clear_key", {}, 10.0)
+	var payload := {}
+	if _schema_version >= AI_ENDPOINTS_SCHEMA:
+		payload["provider_id"] = _endpoint_id()
+	_send("ai.clear_key", payload, 10.0)
 
 func _test_key() -> void:
 	_send("ai.test", {}, 20.0)
@@ -1369,6 +1789,10 @@ func _refresh_controls() -> void:
 	vision_model.editable = vision_ready
 	vision_max_dimension.editable = vision_ready
 	vision_interval.editable = vision_ready
+	vision_min_gap.editable = vision_ready
+	vision_max_per_day.editable = vision_ready
+	vision_quiet_start.editable = vision_ready
+	vision_quiet_end.editable = vision_ready
 	# Desktop controls stay unavailable once the service reported the command
 	# as missing, or when the service is too old to accept the desktop group:
 	# saving a setting the service cannot honour silently drops the choice.
@@ -1383,6 +1807,19 @@ func _refresh_controls() -> void:
 	ai_key_button.disabled = not ai_enabled
 	ai_clear_key_button.disabled = not ai_enabled
 	ai_test_button.disabled = not ai_enabled
+	# The endpoint list, thinking and web search are schema v12 shape; sending
+	# them to an older service would reject the whole patch.
+	var endpoints_ready := ai_enabled and _schema_version >= AI_ENDPOINTS_SCHEMA
+	ai_endpoint_select.disabled = not endpoints_ready
+	ai_endpoint_add.disabled = not endpoints_ready
+	ai_endpoint_remove.disabled = not endpoints_ready or _endpoint_ids(_group(_settings_document, "ai")).size() <= 1
+	ai_vision_model.editable = endpoints_ready
+	ai_thinking.disabled = not endpoints_ready
+	ai_reasoning_effort.disabled = not endpoints_ready
+	web_search_enabled.disabled = not endpoints_ready
+	web_search_engine.disabled = not endpoints_ready or not web_search_enabled.button_pressed
+	web_search_results.editable = endpoints_ready and web_search_enabled.button_pressed
+	web_search_fetch.disabled = not endpoints_ready or not web_search_enabled.button_pressed
 	quiet_button.disabled = not (ready and _autonomy_available)
 	vision_status.text = vision_hint(ready, _supports_schema(11), _vision_available,
 		vision_enabled.button_pressed, _ai_available)

@@ -253,7 +253,7 @@ def test_ai_set_key_is_a_real_command_and_never_persists_the_key(tmp_path):
     store.secrets_store = _MemorySecretStore()
     event, payload = dispatch({'type': 'ai.set_key', 'id': 'key',
                                'payload': {'key': 'sk-test-only'}}, store)
-    assert (event, payload) == ('result', {'saved': True})
+    assert (event, payload) == ('result', {'saved': True, 'provider_id': 'default'})
     assert store.secrets_store.value == 'sk-test-only'
     disk = (tmp_path / 'settings.json').read_text('utf-8')
     assert 'sk-test-only' not in disk

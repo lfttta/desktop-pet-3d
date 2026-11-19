@@ -12,13 +12,28 @@ const Hotkeys = preload("res://scripts/platform/hotkeys.gd")
 ## many the oldest are dropped rather than showing an unreadable wall of text.
 const MAX_DEFERRED_TIMER_BUBBLES := 10
 
+## One screenshot analysis (capture + provider round trip) is slower than a chat
+## turn but still bounded: the service caps the image at `vision.max_dimension`
+## and the provider timeout applies. 45 s covers a cold capture on a large virtual
+## screen without letting a hung request hold the transport forever.
+const VISION_TIMEOUT_SECONDS := 45.0
+## Said while the capture is in flight, so a slow screen does not look like a
+## dead button.
+const VISION_LOOKING_LINE := "让我看一眼屏幕…"
+
 ## The stock client forwards server-initiated `autonomy.bubble` events but drops
 ## every other frame that has no pending request. `timer.due` is exactly such a
 ## frame (the service posts it with the synthetic id "timer"), and so are the
-## speech results: `tts.synthesize` answers at once and the service posts
-## `tts.ready`/`tts.failed` under the synthesis request id afterwards. This thin
-## subclass relays those types to the same `event_received` signal without
-## touching the transport's request bookkeeping.
+## speech and vision results: `tts.synthesize` and `vision.analyze` answer at
+## once and the service posts `tts.ready`/`tts.failed` and `vision.proactive`
+## under ids the transport never registered. This thin subclass relays those
+## types to the same `event_received` signal without touching the transport's
+## request bookkeeping.
+##
+## `vision.proactive` is the one frame produced by a request that never
+## started: the service's own heartbeat captures the screen, so no app-side
+## request id exists to match. A manual `vision.analyze` keeps its request
+## pending and is therefore *not* relayed here — the transport emits it once.
 class DesktopServiceClient extends ServiceClient:
 	func _dispatch(message: Dictionary) -> void:
 		var id := str(message.get("id", ""))
@@ -28,7 +43,7 @@ class DesktopServiceClient extends ServiceClient:
 		if known or not payload is Dictionary:
 			return
 		var type := str(message.get("type", ""))
-		if type == "timer.due" or type == "tts.ready" or type == "tts.failed":
+		if type == "timer.due" or type == "tts.ready" or type == "tts.failed" or type == "vision.proactive":
 			event_received.emit(id, type, payload)
 
 var client: Node
@@ -81,6 +96,10 @@ var _deferred_timer_bubbles: Array = []
 ## cancel, unavailable) clears it, so the waiting line measures a real request's
 ## age instead of counting from a stale send.
 var _chat_request_ms := -1
+## Transport request id of the manual `vision.analyze` in flight, or "" when none.
+## The service answers it at once and the description arrives later as
+## `vision.done` / `vision.error` under that same id.
+var _vision_pending := ""
 ## Whether the in-flight request already had its one waiting attempt. Stopping
 ## after the first attempt keeps a cooled-down or silenced try from being
 ## retried — and the phrase file re-parsed — on every frame of a long stream.
@@ -356,6 +375,8 @@ func _create_windows() -> void:
 		bubble_reply_submitted.connect(_on_bubble_reply_submitted)
 	if not bubble_chat_requested.is_connected(_on_bubble_chat_requested):
 		bubble_chat_requested.connect(_on_bubble_chat_requested)
+	if not bubble_vision_requested.is_connected(_on_bubble_vision_requested):
+		bubble_vision_requested.connect(_on_bubble_vision_requested)
 	emotion_presenter = EmotionPresenter.new()
 	add_child(emotion_presenter)
 	emotion_presenter.configure(client, self)
@@ -487,6 +508,81 @@ func _on_bubble_chat_requested() -> void:
 	if chat_window and chat_window.has_method("focus_input"):
 		chat_window.focus_input()
 
+## The reply bar's "看一眼" button: ask the service for one screenshot analysis.
+##
+## `vision.analyze` is asynchronous — it answers `accepted` at once and the
+## description arrives later as `vision.done` under the returned request id,
+## which the transport now keeps pending until that terminal frame. Every
+## synchronous refusal (disabled, missing key, budget, busy, circuit open) comes
+## back as an `error` reply instead, so the pet can say something honest rather
+## than stay silent. The reply bar is already closed by the time this runs.
+func _on_bubble_vision_requested() -> void:
+	if client == null or client.state != "ready":
+		show_bubble("后台服务还没连上，现在看不了屏幕。", _bubble_seconds())
+		return
+	if _vision_pending:
+		# One capture at a time: a second click while the first is in flight would
+		# only collect a `busy` error from the service.
+		show_bubble("我还在看上一眼，稍等。", _bubble_seconds())
+		return
+	var id: String = client.request("vision.analyze", {}, VISION_TIMEOUT_SECONDS)
+	if id.is_empty():
+		show_bubble("这会儿看不了屏幕。", _bubble_seconds())
+		return
+	_vision_pending = id
+	show_bubble(VISION_LOOKING_LINE, _bubble_seconds())
+
+## Terminal frames for the manual capture. Every path ends here, whether the
+## service said `vision.done` / `vision.error` as an event or the transport
+## reported a plain `error` refusal, so the pending id is cleared exactly once
+## and the button can be pressed again.
+##
+## A `vision.done` description is spoken as well as bubbled, like a chat reply
+## would be: it is the pet's own line, and the speech player already honours
+## `voice.enabled`.
+func _on_vision_event(id: String, type: String, payload: Dictionary) -> void:
+	if _vision_pending.is_empty() or id != _vision_pending:
+		return
+	_vision_pending = ""
+	if type == "vision.done":
+		var text := str(payload.get("text", "")).strip_edges()
+		if text.is_empty():
+			show_bubble("我没看清屏幕。", _bubble_seconds())
+			return
+		show_bubble(text, _bubble_seconds())
+		local_line_spoken.emit(text)
+		return
+	# `vision.error`, a transport `error`, or an unexpected terminal shape: the
+	# message the service attached is already Chinese, so show it verbatim.
+	var message := str(payload.get("message", "")).strip_edges()
+	show_bubble(message if not message.is_empty() else "我这次没看清屏幕。", _bubble_seconds())
+
+## Whether the reply bar should offer "看一眼". The service reports vision as
+## unavailable off Windows; on a build without the capability the button would
+## only produce an error, so it stays hidden. `vision.enabled` comes from the
+## settings document already in hand, which keeps opening the bar off the
+## service request path.
+##
+## A stored `false` hides the button even though the capability is present,
+## because the service would refuse the capture with `not_available`.
+func _vision_button_available() -> bool:
+	if client == null or client.state != "ready":
+		return false
+	var feature: Variant = client.feature("vision")
+	if not (feature is Dictionary and bool((feature as Dictionary).get("available", false))):
+		return false
+	var group: Variant = saved_settings.get("vision")
+	return group is Dictionary and bool((group as Dictionary).get("enabled", false))
+
+## Proactive captures arrive with the synthetic id "vision" and have no request
+## of their own, so they always show a bubble: the pet took the initiative and
+## the user should see why it suddenly spoke.
+func _on_proactive_vision(text: String) -> void:
+	var line := text.strip_edges()
+	if line.is_empty():
+		return
+	show_bubble(line, _bubble_seconds())
+
 ## Forwards the reply's spoken line to the speech player. The chat window owns
 ## the session; this only adds the one connection it does not react to itself.
 func _connect_chat_speech() -> void:
@@ -591,7 +687,25 @@ func _apply_voice_settings() -> void:
 ## service, but a reconnect or a retried transport frame could repeat it; the id
 ## set keeps the same reminder from popping twice. The text uses the same bubble
 ## switches and duration as every other desktop bubble.
-func _on_service_event(_id: String, type: String, payload: Dictionary) -> void:
+##
+## Vision frames share this channel: `vision.done` / `vision.error` finish a
+## manual capture, and `vision.proactive` is the service's own heartbeat capture,
+## which has no request at all.
+##
+## Both vision frames carry the *transport* id, not the `vision-…` id the service
+## put in the accepted payload: `RequestContext.emit` frames everything under the
+## request that started it. The pending id therefore stays the transport id, and
+## the `accepted` frame only needs to be swallowed so it is not mistaken for a
+## reminder.
+func _on_service_event(id: String, type: String, payload: Dictionary) -> void:
+	if type == "accepted":
+		return
+	if type == "vision.done" or type == "vision.error":
+		_on_vision_event(id, type, payload)
+		return
+	if type == "vision.proactive":
+		_on_proactive_vision(str(payload.get("text", "")))
+		return
 	if type != "timer.due":
 		return
 	var text := str(payload.get("text", "")).strip_edges()
@@ -749,6 +863,14 @@ func _apply_behavior_settings() -> void:
 		behavior.walk_enabled = enabled
 
 func _on_request_finished(id: String, type: String, payload: Dictionary) -> void:
+	# A manual capture ends twice: the terminal `vision.done` / `vision.error`
+	# event clears `_vision_pending` through `_on_service_event`, and the transport
+	# then reports the same terminal frame here via `request_finished`. The event
+	# side usually wins, but the order is not guaranteed, so both paths funnel into
+	# one handler that only acts while the id is still pending.
+	if not _vision_pending.is_empty() and id == _vision_pending:
+		_on_vision_event(id, type, payload)
+		return
 	if not _saving.has(id):
 		return
 	var user_initiated: bool = _saving[id]

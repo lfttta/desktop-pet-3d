@@ -31,13 +31,19 @@ Windows 桌面 3D 陪伴桌宠：Godot 4.7 负责窗口、角色与动作，Pyth
 - 云端主动消息 + 本地台词回退；失败指数退避；相似内容去重；不写记忆、不改人格。
 - 默认值：桌面感知开启，主动行为关闭，云端主动消息开启（随主动行为生效）。
 
+### 识屏（截图理解）
+- `vision.analyze` 截全屏或指定显示器，最长边压到 `vision.max_dimension`，图像只在内存里转一次 base64，**不落盘**。
+- 入口：桌面气泡 → 回复栏「看一眼」；另有服务心跳按 `proactive_interval_seconds` 自动截图，结果以 `vision.proactive` 推成气泡。
+- 受 `vision.enabled` 开关、AI 预算预留与熔断共同约束；默认关闭。
+- 设置页（自主行为页）可改开关、识屏模型、最长边与主动间隔；仅 schema v11 且服务声明 capability 时可用。
+
 ### 骨骼与动作库
 - 统一骨骼 + 65 个动作（核心、舞蹈、情绪、互动、日常、移动、道具、姿态）。
 - 右键角色或托盘菜单触发；`动作预览.cmd` 可查看全部动作、速度、方向、表情。
 - 聊天模型的 `action` 字段仍只允许原有 8 个动作 id（`none/idle/walk/turn/wave/pickup/fall/recover`）；65 个动作通过菜单手动使用。
 
 ### 设置、用量与诊断
-- 设置 schema v5，支持 v1–v4 迁移。
+- 设置 schema v11，支持 v1–v10 迁移。
 - API Key 使用 Windows DPAPI 保存，不进入仓库、设置文件、日志或诊断包。
 - 用量账本：今日/本月、按模型、按天。
 - 诊断导出 zip：manifest、脱敏设置、诊断信息、日志。
@@ -138,7 +144,7 @@ Python（3.13.14）：
 python -m pytest tests/service tests/assets -q
 ```
 
-当前基线：`530 passed, 2 skipped`。
+当前基线：`1123 passed, 4 skipped`（2026-11-19 实测）。
 
 Godot headless（在仓库根执行）：
 
@@ -147,7 +153,7 @@ Godot headless（在仓库根执行）：
 "%GODOT%" --headless --path app --script res://tests/test_action_wiring.gd
 ```
 
-完整套件清单以 `tools/build_stage2.py` 为准；当前 17 个套件全部 `failures=0`，另加 `main.gd --check-only`。
+完整套件清单以 `tools/build_stage2.py` 为准；当前 31 个套件全部 `failures=0`，另加 `main.gd --check-only`、`verify_recovery.gd` 与 `verify_recovery_runtime.gd`。首次从零克隆后要先 `--headless --path app --import` 生成 `.godot` 导入缓存，否则角色模型加载失败会让 `bubble_input`、`pet_interactions`、`greeting`、`emotion_presenter` 四个套件报失败——那是缺缓存，不是代码坏。
 
 完整构建（原生编译、PyInstaller、Godot 导出、整包验收）需要本机工具链：
 
@@ -157,8 +163,10 @@ python -B tools/build_stage2.py
 
 ## 已知限制
 
-- 桌面感知仅 Windows；其他平台返回 `unknown`。
-- 主动行为、人格成长、记忆压缩默认关闭，需要在设置中开启。
+- 桌面感知与识屏仅在 Windows 生效；其他平台返回 `unknown` / `not_available`。
+- 主动行为、人格成长、记忆压缩、识屏默认关闭，需要在设置中开启。
+- 识屏需要 Provider 支持图像输入；`vision.model` 留空时沿用 `ai.model`。
+- 主动识屏按固定间隔运行，没有"只在特定场景才看"的智能触发。
 - 向量检索需要支持 embeddings 的 Provider；未配置时 `memory.index.*` 返回 `unavailable`。
 - 仓库只包含 Godette 一个角色模型；其他历史角色素材已移除。
 - 聊天模型的动作白名单仍是 8 个；65 个动作通过右键/托盘菜单和动作预览使用。
@@ -177,7 +185,7 @@ python -B tools/build_stage2.py
 
 ## 开发约定
 
-- 主开发分支：`feat/v3-core-actions`
+- 主开发分支：`main`（单个集成分支，实现走 `feat/*` 分支 + worktree）
 - 备份标签：`pre-actions-merge`
 - 协作约定见 `AGENTS.md`
 - 验收记录见 `docs/v3-acceptance.md` 与 `docs/合并记录.md`

@@ -6,6 +6,9 @@ extends Node3D
 signal bubble_reply_submitted(text: String)
 ## Emitted by the reply bar's "聊天" button.
 signal bubble_chat_requested
+## Emitted by the reply bar's "看一眼" button. main.gd owns the service request
+## and turns the answer into a bubble.
+signal bubble_vision_requested
 ## Emitted when a click phrase or the start greeting was picked, so main.gd can
 ## also read the line aloud through the TTS player. The player itself checks
 ## voice.enabled, so a disabled switch keeps the line bubble-only.
@@ -615,11 +618,13 @@ func _ensure_reply_bar() -> void:
 	reply_bar.size = Vector2i(Vector2(ReplyBar.BAR_SIZE) * ui_scale)
 	reply_bar.submitted.connect(func(text: String): bubble_reply_submitted.emit(text))
 	reply_bar.chat_requested.connect(func(): bubble_chat_requested.emit())
+	reply_bar.vision_requested.connect(func(): bubble_vision_requested.emit())
 
 
 ## Opens the bar aligned with the bubble and keeps it inside the work area.
 func _open_reply_bar(bubble_rect: Rect2) -> void:
 	_ensure_reply_bar()
+	reply_bar.set_vision_available(_vision_button_available())
 	var area_rect := _work_area()
 	var bar_size: Vector2i = reply_bar.size
 	var x := int(bubble_rect.get_center().x - bar_size.x * 0.5)
@@ -649,6 +654,16 @@ func _pointer_in_bubble(cursor: Vector2i) -> bool:
 ## Widest the bubble may get: never wider than the window that draws it.
 func _bubble_max_width() -> float:
 	return maxf(1.0, float(get_window().size.x) - BUBBLE_WINDOW_MARGIN * 2.0)
+
+
+## Whether the reply bar should offer "看一眼". The base stage-0 window has no
+## service and no settings document, so it never shows the button; main.gd
+## overrides this with the real capability plus `vision.enabled` check.
+##
+## Kept as a small virtual seam rather than a direct service request so opening
+## the bar never depends on the transport answering.
+func _vision_button_available() -> bool:
+	return false
 
 ## Pins the bubble above the character's head and inside the work area.
 func _update_bubble_position() -> void:

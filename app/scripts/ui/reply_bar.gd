@@ -15,6 +15,10 @@ signal submitted(text: String)
 signal cancelled(text: String)
 ## Emitted by the "聊天" button: open the full chat window.
 signal chat_requested
+## Emitted by the "看一眼" button: ask the service to describe this screen. The
+## answer arrives as a `vision.done` event and is shown in the desktop bubble, so
+## the bar closes exactly like the chat button does.
+signal vision_requested
 
 const BACKGROUND := Color("1c2532")
 const BAR_SIZE := Vector2i(380, 58)
@@ -22,6 +26,7 @@ const PADDING := 8
 
 var entry: LineEdit
 var chat_button: Button
+var vision_button: Button
 var _built := false
 ## Last text the bar was dismissed with. `open_at` puts it back so a lost focus
 ## (clicking the desktop, switching apps) does not discard what was typed.
@@ -73,6 +78,12 @@ func _ensure_nodes() -> void:
 	chat_button.text = "聊天"
 	chat_button.pressed.connect(_on_chat_pressed)
 	row.add_child(chat_button)
+	vision_button = Button.new()
+	vision_button.text = "看一眼"
+	vision_button.tooltip_text = "让桌宠看一眼屏幕并说出内容"
+	vision_button.visible = false
+	vision_button.pressed.connect(_on_vision_pressed)
+	row.add_child(vision_button)
 
 
 ## Shows the bar at `screen_position` (the bubble's top-left in screen pixels)
@@ -119,6 +130,25 @@ func _on_entry_gui_input(event: InputEvent) -> void:
 func _on_chat_pressed() -> void:
 	_cancel()
 	chat_requested.emit()
+
+
+## Shows or hides the "看一眼" button. The button is hidden by default because
+## the service advertises vision as unavailable off Windows and while
+## `vision.enabled` is off; a permanently dead button would be worse than none.
+func set_vision_available(value: bool) -> void:
+	_ensure_nodes()
+	if vision_button != null:
+		vision_button.visible = value
+
+
+## True when the "看一眼" button is on screen, so a test can assert the gate.
+func vision_visible() -> bool:
+	return vision_button != null and vision_button.visible
+
+
+func _on_vision_pressed() -> void:
+	_cancel()
+	vision_requested.emit()
 
 
 func _on_focus_exited() -> void:

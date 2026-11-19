@@ -170,6 +170,25 @@ const DESKTOP_LABELS := {
 	"active_interaction": "交互中",
 	"active_work": "专注工作",
 }
+# Defaults mirror service/settings.py VISION_DEFAULTS. The vision group only
+# exists from schema v11; a v10 or older service rejects the whole patch when it
+# sees the key, so it must receive none of these.
+const VISION_DEFAULTS := {
+	"enabled": false,
+	"model": "",
+	"max_dimension": 1280,
+	"proactive_interval_seconds": 1800,
+}
+# spin boxes must cover the full service ranges or a saved value is silently
+# clamped on the way back: service/settings.py allows max_dimension 64..7680 and
+# proactive_interval_seconds 60..86400.
+const VISION_MAX_DIMENSION_MIN := 64
+const VISION_MAX_DIMENSION_MAX := 7680
+const VISION_INTERVAL_MIN := 60
+const VISION_INTERVAL_MAX := 86400
+# The service hands `vision.model` to the provider as-is; an empty value means
+# "use ai.model", which is why the placeholder names the chat model instead.
+const VISION_MODEL_MAX_CHARS := 200
 
 var tabs: TabContainer
 var name_input: LineEdit
@@ -260,12 +279,21 @@ var bubble_show_replies: CheckButton
 var greeting_enabled: CheckButton
 var greeting_on_start: CheckButton
 var greeting_cooldown: SpinBox
+var vision_enabled: CheckButton
+var vision_model: LineEdit
+var vision_max_dimension: SpinBox
+var vision_interval: SpinBox
+var vision_status: Label
 var _service
 var _requests := {}
 var _service_state := "stopped"
 var _ai_available := true
 var _autonomy_available := false
 var _desktop_available := true
+# False once the service reported vision as missing or its group came back as
+# `not_available`; saving a switch the service cannot honour would silently
+# drop the choice.
+var _vision_available := true
 var _desktop_status_due := 0
 # True once any desktop.status reply has been rendered, so the periodic
 # _refresh_controls() call does not replace the rendered text with a placeholder.
@@ -617,6 +645,22 @@ func _build_autonomy_page() -> void:
 	autonomy_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	quiet_row.add_child(autonomy_status)
 	page.add_child(quiet_row)
+	_section(page, "识屏（截图理解）")
+	vision_enabled = CheckButton.new()
+	vision_enabled.text = "允许拍照看屏幕"
+	_row(page, "识屏", vision_enabled)
+	vision_model = LineEdit.new()
+	vision_model.max_length = VISION_MODEL_MAX_CHARS
+	vision_model.placeholder_text = "留空则用上面的聊天模型"
+	_row(page, "识屏模型", vision_model)
+	vision_max_dimension = _spin(VISION_MAX_DIMENSION_MIN, VISION_MAX_DIMENSION_MAX, 1)
+	_row(page, "截图最长边（像素）", vision_max_dimension)
+	vision_interval = _spin(VISION_INTERVAL_MIN, VISION_INTERVAL_MAX, 60)
+	_row(page, "主动识屏间隔（秒）", vision_interval)
+	vision_status = Label.new()
+	vision_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	vision_status.text = "识屏未接入。"
+	page.add_child(vision_status)
 	_section(page, "气泡与问候")
 	bubble_enabled = CheckButton.new()
 	bubble_enabled.text = "在头顶显示气泡"
@@ -728,6 +772,7 @@ func _bind_service() -> void:
 	if not _service.capabilities_received.is_connected(_on_capabilities):
 		_service.capabilities_received.connect(_on_capabilities)
 	_autonomy_available = _feature_available("autonomy")
+	_vision_available = _feature_available("vision")
 	for panel in _panels():
 		if panel and panel.has_method("configure"):
 			panel.configure(_service)
@@ -850,6 +895,13 @@ func populate(settings: Dictionary) -> void:
 	greeting_on_start.button_pressed = bool(greeting.get("on_start", GREETING_DEFAULTS.on_start))
 	greeting_cooldown.value = clampf(float(greeting.get("cooldown_minutes", GREETING_DEFAULTS.cooldown_minutes)),
 		float(GREETING_COOLDOWN_MIN), float(GREETING_COOLDOWN_MAX))
+	var vision := _group(settings, "vision")
+	vision_enabled.button_pressed = bool(vision.get("enabled", VISION_DEFAULTS.enabled))
+	vision_model.text = str(vision.get("model", VISION_DEFAULTS.model))
+	vision_max_dimension.value = clampf(float(vision.get("max_dimension", VISION_DEFAULTS.max_dimension)),
+		float(VISION_MAX_DIMENSION_MIN), float(VISION_MAX_DIMENSION_MAX))
+	vision_interval.value = clampf(float(vision.get("proactive_interval_seconds", VISION_DEFAULTS.proactive_interval_seconds)),
+		float(VISION_INTERVAL_MIN), float(VISION_INTERVAL_MAX))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
@@ -945,6 +997,15 @@ func _save() -> void:
 			"dnd_policy": _policy_value(dnd_policy, DESKTOP_DEFAULTS.dnd_policy),
 			"work_focus_policy": _policy_value(work_focus_policy, DESKTOP_DEFAULTS.work_focus_policy),
 			"idle_policy": _policy_value(idle_policy, DESKTOP_DEFAULTS.idle_policy),
+		}
+	# vision is a schema v11 group; sending it to a v10 or older service rejects
+	# the whole patch, so only a service that advertises v11 receives it.
+	if _supports_schema(11) and _vision_available:
+		patch["vision"] = {
+			"enabled": vision_enabled.button_pressed,
+			"model": vision_model.text.strip_edges(),
+			"max_dimension": int(vision_max_dimension.value),
+			"proactive_interval_seconds": int(vision_interval.value),
 		}
 	# bubble/greeting are schema v7 groups; an older service rejects the whole
 	# patch when it sees keys it does not know.
@@ -1300,6 +1361,14 @@ func _refresh_controls() -> void:
 	cloud_proactive.disabled = not (ready and _supports_desktop())
 	# The walk gate only arrived with schema v11.
 	walk_enabled.disabled = not (ready and _supports_walk_enabled())
+	# The vision group is also schema v11, and it additionally needs the service
+	# to advertise the capability: on a non-Windows build the service reports
+	# vision.available=false and cannot honour the switch at all.
+	var vision_ready := ready and _supports_schema(11) and _vision_available
+	vision_enabled.disabled = not vision_ready
+	vision_model.editable = vision_ready
+	vision_max_dimension.editable = vision_ready
+	vision_interval.editable = vision_ready
 	# Desktop controls stay unavailable once the service reported the command
 	# as missing, or when the service is too old to accept the desktop group:
 	# saving a setting the service cannot honour silently drops the choice.
@@ -1315,6 +1384,8 @@ func _refresh_controls() -> void:
 	ai_clear_key_button.disabled = not ai_enabled
 	ai_test_button.disabled = not ai_enabled
 	quiet_button.disabled = not (ready and _autonomy_available)
+	vision_status.text = vision_hint(ready, _supports_schema(11), _vision_available,
+		vision_enabled.button_pressed, _ai_available)
 	if not ready:
 		ai_key_status.text = "后台服务未连接。"
 		autonomy_status.text = "后台服务未连接。"
@@ -1333,6 +1404,23 @@ func _refresh_controls() -> void:
 	elif not _desktop_known:
 		desktop_state_label.text = "当前：—"
 
+## Pure text builder behind the vision hint line, so every reason is testable
+## without building a service or a window: an old service, a build without the
+## capability, the user's own switch, and a missing AI key each leave 识屏
+## unusable for a different cause and deserve their own words.
+static func vision_hint(ready: bool, schema_ok: bool, available: bool, enabled: bool, ai_ok: bool) -> String:
+	if not ready:
+		return "识屏：后台服务未连接。"
+	if not schema_ok:
+		return "识屏：后台服务版本过旧，需要设置 schema v11。"
+	if not available:
+		return "识屏未接入。"
+	if not enabled:
+		return "识屏已关闭。"
+	if not ai_ok:
+		return "识屏需要 AI 密钥，请先在 AI 页保存密钥。"
+	return "识屏已开启：点气泡里的「看一眼」或等主动识屏。"
+
 func show_status(state: String, detail: String) -> void:
 	# A reconnect invalidates the previous desktop reading and its throttle, so
 	# the next open queries again instead of showing "service not connected".
@@ -1346,6 +1434,7 @@ func show_status(state: String, detail: String) -> void:
 		_ai_available = true
 		_autonomy_available = _feature_available("autonomy")
 		_desktop_available = true
+		_vision_available = _feature_available("vision")
 		# The window may have been populated before the handshake; refresh the
 		# schema so the newer controls unlock once the real service is known.
 		if _service != null:

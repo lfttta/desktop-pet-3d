@@ -18,11 +18,12 @@ signal capabilities_received(features: Dictionary, personas: Array)
 const Decoder = preload("res://scripts/protocol_decoder.gd")
 const STREAM_TIMEOUT_SECONDS := 40.0
 const STREAM_TIMEOUT_MS := 40000
-const TERMINAL_EVENTS := ["chat.done", "chat.error"]
-# A stalled generation or a slow periodic poll must not tear down the whole
-# transport: those requests fail locally and the service keeps running. Other
-# commands keep the older behaviour where a timeout is a transport failure.
-const LOCAL_TIMEOUT_COMMANDS := ["chat.send", "state.get", "desktop.status"]
+const TERMINAL_EVENTS := ["chat.done", "chat.error", "vision.done", "vision.error"]
+# A stalled generation, a slow periodic poll or a screenshot analysis must not
+# tear down the whole transport: those requests fail locally and the service
+# keeps running. Other commands keep the older behaviour where a timeout is a
+# transport failure.
+const LOCAL_TIMEOUT_COMMANDS := ["chat.send", "state.get", "desktop.status", "vision.analyze"]
 ## Persistent auto-reconnect: 1s, 2s, 4s … capped at 30s. A successful handshake
 ## resets the backoff, so a service that crashes repeatedly is always retried
 ## instead of leaving the pet inert after a single attempt.

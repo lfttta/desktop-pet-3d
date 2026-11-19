@@ -8,7 +8,7 @@ transport loop and error envelopes stay unchanged.
 
 from service import PROTOCOL_VERSION, SERVICE_VERSION, vision
 from service.features import (ai, autonomy, capabilities, chat, desktop, diag, expression,
-                              growth, memory, state, timers, usage, voice)
+                              growth, island, memory, state, timers, usage, voice)
 from service.persona import public_catalog
 from service.protocol import ProtocolError
 from service.settings import ValidationError
@@ -101,6 +101,7 @@ HANDLERS = {
     **desktop.COMMANDS,
     **voice.COMMANDS,
     **vision.COMMANDS,
+    **island.COMMANDS,
 }
 
 

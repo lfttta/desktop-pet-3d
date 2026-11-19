@@ -9,11 +9,11 @@ state instead of pretending to work.
 from copy import deepcopy
 
 from service import vision
-from service.features import (autonomy, chat, desktop, diag, expression, growth, memory,
-                              state, timers, usage, voice)
+from service.features import (autonomy, chat, desktop, diag, expression, growth, island,
+                              memory, state, timers, usage, voice)
 
 FEATURE_MODULES = (autonomy, chat, memory, state, expression, growth, timers, usage, diag,
-                   desktop, voice, vision)
+                   desktop, voice, vision, island)
 
 
 def capabilities():

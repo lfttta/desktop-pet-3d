@@ -364,7 +364,7 @@ def serve(directory, input_stream, output_stream, error_stream):
         # way out.
         store.log = log
         from service.behavior.proactive import ProactiveScheduler
-        from service.features import timers
+        from service.features import island, timers
         from service.vision import get_vision_service
         scheduler = None
         speech = None
@@ -373,6 +373,10 @@ def serve(directory, input_stream, output_stream, error_stream):
             scheduler = ProactiveScheduler(runtime, store, database)
             runtime.register_tick(scheduler.tick)
             timers.register_tick(runtime, database)
+            # The island heartbeat exists, but samples only while the app keeps
+            # asking: the sampler is created by the first island.status request,
+            # and the hook does nothing until that happens.
+            island.register_tick(runtime, store)
             # The speech worker renders off the service thread; closing it on
             # the way out releases the render thread even if the loop raised.
             speech = TtsWorker(runtime, directory)

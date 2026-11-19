@@ -1002,7 +1002,13 @@ def _chat_default_for(hotkeys):
 
 
 def _add_missing_groups(document):
-    """Add the v4..v11 groups/keys while preserving every value already stored."""
+    """Add the v4..v11 groups/keys, then apply the v12 `ai` reshape.
+
+    This is the one place every older version converges, so the reshape lives
+    here: a v3..v11 document all arrive with the pre-v12 flat `ai` group, and
+    leaving it unreshaped made `validate_document` reject the whole file (a
+    backup-and-reset on the user's first launch after upgrading).
+    """
     migrated = deepcopy(document)
     migrated['schema_version'] = SCHEMA_VERSION
     for name in ('voice', 'behavior', 'performance', 'bubble', 'greeting',
@@ -1017,6 +1023,12 @@ def _add_missing_groups(document):
     behavior = migrated.get('behavior')
     if type(behavior) is dict:
         behavior.setdefault('walk_enabled', BEHAVIOR_DEFAULTS['walk_enabled'])
+    # A v12 "+" marker: a pre-v12 group has no endpoint list. The user chose to
+    # reconfigure rather than carry the old flat fields over, so the group is
+    # replaced by the default single endpoint.
+    ai = migrated.get('ai')
+    if type(ai) is dict and 'providers' not in ai:
+        migrated['ai'] = deepcopy(AI_DEFAULTS)
     return migrated
 
 
@@ -1091,27 +1103,22 @@ def _upgrade_v9(document):
 
 
 def _upgrade_v10(document):
-    """Add the v11 vision group and behavior.walk_enabled to a v10 document."""
+    """Add the v11 vision group and behavior.walk_enabled to a v10 document.
+
+    The v12 `ai` reshape comes with `_add_missing_groups`, which every older
+    version converges on.
+    """
     return _add_missing_groups(document)
 
 
 def _upgrade_v11(document):
-    """Reshape the `ai` group into the v12 endpoint list.
+    """Upgrade a v11 document to v12.
 
-    The user chose to reconfigure rather than carry the old flat fields over:
-    a v11 document has one endpoint with no notion of thinking, web search or a
-    separate vision model, and silently inventing them would leave a config that
-    looks complete but was never confirmed. The old values are therefore
-    replaced by the defaults; the rest of the document is preserved untouched.
-
-    A v11 `ai` group still validates as a *patch* (its keys are a subset of the
-    v12 ones), so only the whole-group projection is needed here.
+    The only v12 change is the `ai` reshape, which `_add_missing_groups` applies
+    for every older version; keep the entry point so the migration table stays
+    explicit about which version added what.
     """
-    migrated = _add_missing_groups(document)
-    ai = migrated.get('ai')
-    if type(ai) is dict:
-        migrated['ai'] = deepcopy(AI_DEFAULTS)
-    return migrated
+    return _add_missing_groups(document)
 
 
 def migrate_document(document):

@@ -159,6 +159,37 @@ def test_v11_document_reshapes_the_ai_group(tmp_path):
     assert any('schema version 12' in warning for warning in store.warnings)
 
 
+@pytest.mark.parametrize('version, dropped', [
+    (10, ('vision',)),
+    (9, ('vision',)),
+    (8, ('vision',)),
+    (6, ('bubble', 'greeting', 'hotkeys', 'vision')),
+])
+def test_every_older_version_also_gets_the_ai_reshape(tmp_path, version, dropped):
+    """The reshape must ship on every migration path, not only the v11 one.
+
+    A v10 file skipped it during development: the document then failed v12
+    validation and the store backed everything up and reset it, so an upgrading
+    user lost every setting on first launch.
+    """
+    document = json.loads(json.dumps(DEFAULTS))
+    document['schema_version'] = version
+    for key in ('providers', 'active', 'web_search', 'vision_model', 'thinking',
+                'reasoning_effort'):
+        document['ai'].pop(key, None)
+    for key in dropped:
+        document.pop(key, None)
+    _write(tmp_path, document)
+    store = SettingsStore(tmp_path)
+    assert store.settings['schema_version'] == 12
+    assert isinstance(store.settings['ai'].get('providers'), dict)
+    assert store.settings['ai']['providers'] == AI_DEFAULTS['providers']
+    assert store.settings['ai']['active'] == 'default'
+    # The migration is clean: no backup-and-reset warning appears.
+    assert store.warnings == [] or all('Invalid settings' not in w
+                                       for w in store.warnings)
+
+
 @pytest.mark.skipif(sys.platform != 'win32', reason='DPAPI is Windows-only')
 def test_keys_are_stored_per_endpoint(tmp_path):
     from service.secrets import SecretsError, SecretStore

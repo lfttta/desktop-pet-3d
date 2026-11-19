@@ -29,6 +29,9 @@ var _last_user_text := ""
 var _streaming := false
 var _last_retryable := false
 var _chat_blocked := false
+var _reasoning_panel: VBoxContainer
+var _reasoning_text: Label
+var _reasoning_summary: Label
 
 func _ready() -> void:
 	title = "Pet3D 聊天"
@@ -131,6 +134,8 @@ func configure_chat(service, settings: Dictionary) -> void:
 		_session.history_unavailable.connect(_on_history_unavailable)
 		_session.bubble_received.connect(_on_bubble)
 		_session.action_requested.connect(_on_action_requested)
+		_session.reasoning_received.connect(_on_reasoning)
+		_session.status_received.connect(_on_status_note)
 	_session.configure(service)
 	if service and service.has_signal("capabilities_received") and not service.capabilities_received.is_connected(_on_capabilities):
 		service.capabilities_received.connect(_on_capabilities)
@@ -221,6 +226,10 @@ func _send() -> void:
 	_last_retryable = false
 	_streaming = true
 	_active_assistant = null
+	# A new turn gets its own reasoning panel; the previous one stays in history.
+	_reasoning_panel = null
+	_reasoning_text = null
+	_reasoning_summary = null
 	status.text = "正在回复…"
 	input.clear()
 	_refresh_availability()
@@ -265,6 +274,7 @@ func _on_assistant_message(text: String) -> void:
 		_add_message(_persona_display + "：", text)
 	_scroll_to_bottom()
 	_streaming = false
+	_settle_reasoning()
 	_refresh_availability()
 
 func _on_bubble(text: String) -> void:
@@ -282,9 +292,64 @@ func _on_action_requested(action: String) -> void:
 	if not action.is_empty():
 		action_requested.emit(action)
 
+## 思维链增量：收进一个可折叠面板，第一次收到时才创建。
+##
+## 思考内容和正文分开存放，所以它不会混进回复文字；面板默认折叠，用户想看
+## 过程再展开，不想看就完全不占视觉空间。
+func _on_reasoning(text: String) -> void:
+	if text.is_empty():
+		return
+	if _reasoning_panel == null:
+		_reasoning_panel = _build_reasoning_panel()
+	_reasoning_text.text += text
+	_reasoning_summary.text = "深度思考中…（%d 字）" % _reasoning_text.text.length()
+	_scroll_to_bottom()
+
+
+func _build_reasoning_panel() -> VBoxContainer:
+	var block := VBoxContainer.new()
+	var toggle := CheckButton.new()
+	toggle.text = "深度思考"
+	toggle.button_pressed = false
+	_reasoning_text = Label.new()
+	_reasoning_text.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_reasoning_text.visible = false
+	_reasoning_text.add_theme_color_override("font_color", Color(0.6, 0.68, 0.78))
+	_reasoning_summary = Label.new()
+	_reasoning_summary.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_reasoning_summary.add_theme_color_override("font_color", Color(0.55, 0.62, 0.7))
+	toggle.toggled.connect(func(on: bool): _reasoning_text.visible = on)
+	block.add_child(toggle)
+	block.add_child(_reasoning_summary)
+	block.add_child(_reasoning_text)
+	messages.add_child(block)
+	if empty_state:
+		empty_state.visible = false
+	return block
+
+
+## 联网检索的进度提示直接写状态行，不占消息区。
+func _on_status_note(text: String) -> void:
+	if text.strip_edges().is_empty():
+		return
+	status.text = text
+
+
+## 一条回复结束时收起思考面板的摘要文案，正文增量还要继续可读。
+func _settle_reasoning() -> void:
+	if _reasoning_summary != null and _reasoning_text != null:
+		if _reasoning_text.text.is_empty():
+			# 没有思维链的一次回复不该留下空面板。
+			if _reasoning_panel != null:
+				_reasoning_panel.queue_free()
+				_reasoning_panel = null
+		else:
+			_reasoning_summary.text = "思考过程（%d 字，点击展开）" % _reasoning_text.text.length()
+
 func _on_completed(_message: String, usage: Dictionary, memory_ops: Array, state_delta: Dictionary) -> void:
 	_streaming = false
 	_active_assistant = null
+	_settle_reasoning()
 	var total := int(usage.get("total_tokens", 0))
 	var notes: Array[String] = []
 	# With auto_capture off the service hands back candidates instead of writing

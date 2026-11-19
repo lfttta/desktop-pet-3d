@@ -21,6 +21,42 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_ERROR_MESSAGE_CHARS = 200
 
 
+def sends_thinking_param(ai_settings):
+    """Whether this endpoint should receive the `thinking` block at all.
+
+    `auto` means "whatever the model does by default", which for an arbitrary
+    OpenAI-compatible server means sending nothing: a stricter endpoint answers
+    400 to unknown fields. DeepSeek's own host is the one place where `auto`
+    still sends an explicit `disabled`, because that is what keeps a reasoning
+    model from spending the whole budget thinking.
+    """
+    settings = ai_settings if isinstance(ai_settings, dict) else {}
+    mode = str(settings.get('thinking') or 'auto')
+    if mode in ('enabled', 'disabled'):
+        return True
+    return 'deepseek.com' in str(settings.get('base_url') or '').lower()
+
+
+def thinking_payload(ai_settings, force_disable=False):
+    """The thinking-related request fields, or {} when nothing should be sent."""
+    settings = ai_settings if isinstance(ai_settings, dict) else {}
+    if not sends_thinking_param(settings):
+        return {}
+    if force_disable:
+        return {'thinking': {'type': 'disabled'}}
+    mode = str(settings.get('thinking') or 'auto')
+    if mode == 'enabled':
+        effort = str(settings.get('reasoning_effort') or 'high')
+        if effort not in ('low', 'high', 'max'):
+            effort = 'high'
+        return {'thinking': {'type': 'enabled'}, 'reasoning_effort': effort}
+    if mode == 'disabled':
+        return {'thinking': {'type': 'disabled'}}
+    # `auto` on a DeepSeek host: explicit disable keeps a reasoning model from
+    # burning the answer budget on hidden tokens.
+    return {'thinking': {'type': 'disabled'}}
+
+
 class ProviderError(Exception):
     def __init__(self, code, message, retryable=False, status=None):
         super().__init__(message)
@@ -47,6 +83,7 @@ class Completion:
     usage: dict
     model: str = ''
     finish_reason: str = ''
+    reasoning: str = ''
 
 
 def _status_error(status, body=b'', error_cls=ProviderError):
@@ -201,6 +238,13 @@ class OpenAICompatibleProvider:
         self.connect_timeout = max(0.001, int(settings.get('connect_timeout_ms', 5000)) / 1000.0)
         self.request_timeout = max(0.001, int(settings.get('request_timeout_ms', 30000)) / 1000.0)
         self.transport = transport or UrllibTransport()
+        # Kept for `_payload`: thinking is a per-request decision, not a per-call
+        # argument, because the vision and web-search paths must be able to
+        # force it off without rebuilding the provider.
+        self.settings = settings
+
+    def thinking_fields(self, force_disable=False):
+        return thinking_payload(self.settings, force_disable=force_disable)
 
     @property
     def endpoint(self):
@@ -235,18 +279,26 @@ class OpenAICompatibleProvider:
     def _translate(exc):
         return translate_transport_error(exc, ProviderError)
 
-    def _payload(self, messages, stream, max_tokens=None):
-        return {
+    def _payload(self, messages, stream, max_tokens=None, tools=None,
+                 force_thinking_off=False):
+        payload = {
             'model': self.model,
             'messages': messages,
             'stream': stream,
             'temperature': self.temperature,
             'max_tokens': self.max_tokens if max_tokens is None else max_tokens,
         }
+        if tools:
+            payload['tools'] = tools
+        payload.update(self.thinking_fields(force_disable=force_thinking_off))
+        return payload
 
     def stream_chat(self, messages, key, on_delta=None, cancel_event=None,
-                    on_usage=None):
-        response = self._open(self._payload(messages, True), key, cancel_event)
+                    on_usage=None, on_reasoning=None, tools=None,
+                    force_thinking_off=False):
+        response = self._open(self._payload(messages, True, tools=tools,
+                                            force_thinking_off=force_thinking_off),
+                              key, cancel_event)
         try:
             content_type = _header(response, 'Content-Type').lower()
             if 'application/json' in content_type and 'event-stream' not in content_type:
@@ -257,7 +309,7 @@ class OpenAICompatibleProvider:
                     on_usage(completion.usage, completion.model)
                 return completion
             return self._read_stream(response, on_delta, cancel_event,
-                                     on_usage=on_usage)
+                                     on_usage=on_usage, on_reasoning=on_reasoning)
         finally:
             close = getattr(response, 'close', None)
             if close is not None:
@@ -282,8 +334,61 @@ class OpenAICompatibleProvider:
                 except Exception:
                     pass
 
-    def _read_stream(self, response, on_delta, cancel_event, on_usage=None):
+    def complete_with_tools(self, messages, key, tools, force_thinking_off=True,
+                            temperature=None):
+        """One non-streaming call that may return tool calls.
+
+        The research planner needs the raw assistant message (with its
+        `tool_calls`) rather than a Completion, so this returns the choice and
+        message unparsed apart from the text.
+        """
+        payload = self._payload(messages, False, max_tokens=self.max_tokens,
+                                tools=tools, force_thinking_off=force_thinking_off)
+        if temperature is not None:
+            payload['temperature'] = float(temperature)
+        response = self._open(payload, key, None)
+        try:
+            body = self._read_body(response)
+        finally:
+            close = getattr(response, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
+        try:
+            value = json.loads(body.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise ProviderError('invalid_response',
+                                'The provider reply was not valid JSON.', True) from None
+        if not isinstance(value, dict):
+            raise ProviderError('invalid_response',
+                                'The provider reply was not an object.', True)
+        error = value.get('error')
+        if isinstance(error, dict):
+            message = error.get('message') or error.get('type') or 'Provider error.'
+            raise ProviderError('provider_error',
+                                str(message)[:MAX_ERROR_MESSAGE_CHARS], False)
+        choices = value.get('choices')
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError('invalid_response',
+                                'The provider reply has no choices.', True)
+        message = choices[0].get('message')
+        message = dict(message) if isinstance(message, dict) else {}
+        content = message.get('content')
+        message['content'] = content if isinstance(content, str) else ''
+        return {
+            'message': message,
+            'text': message['content'],
+            'usage': parse_usage(value.get('usage')),
+            'model': str(value.get('model') or self.model),
+            'finish_reason': str(choices[0].get('finish_reason') or ''),
+        }
+
+    def _read_stream(self, response, on_delta, cancel_event, on_usage=None,
+                     on_reasoning=None):
         pieces = []
+        reasoning_pieces = []
         usage = {}
         model = ''
         finish_reason = ''
@@ -341,15 +446,28 @@ class OpenAICompatibleProvider:
                 finish_reason = str(choices[0].get('finish_reason') or finish_reason)
                 delta = choices[0].get('delta')
                 if isinstance(delta, dict):
+                    # `reasoning_content` is DeepSeek's and Zhipu's field for the
+                    # visible chain of thought; `reasoning` is what OpenRouter
+                    # and several gateways call the same thing.
+                    thought = delta.get('reasoning_content') or delta.get('reasoning')
+                    if isinstance(thought, str) and thought:
+                        reasoning_pieces.append(thought)
+                        if on_reasoning is not None:
+                            on_reasoning(thought)
                     piece = delta.get('content')
                     if isinstance(piece, str) and piece:
                         pieces.append(piece)
                         if on_delta is not None:
                             on_delta(piece)
         if not pieces and not usage:
-            raise ProviderError('invalid_response',
-                                'The provider returned no content.', True)
-        return Completion(''.join(pieces), parse_usage(usage), model, finish_reason)
+            # A reasoning-only reply (finish_reason=length) is still a reply;
+            # reporting it as "no content" hid the token exhaustion behind a
+            # generic retryable error.
+            if not reasoning_pieces:
+                raise ProviderError('invalid_response',
+                                    'The provider returned no content.', True)
+        return Completion(''.join(pieces), parse_usage(usage), model, finish_reason,
+                          ''.join(reasoning_pieces))
 
     def _read_json(self, response):
         body = self._read_body(response)

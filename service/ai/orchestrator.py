@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 
+from service.ai import research
 from service.ai.budget import BudgetLedger, reservation
 from service.ai.circuit import CircuitBreaker
 from service.ai.prompt import build_messages
@@ -239,6 +240,18 @@ class ChatOrchestrator:
             if usage_model:
                 active.model = usage_model
 
+        # 联网检索在正式回答前跑完：它是一次独立的非流式调用，失败也不阻断回答。
+        if research.wants_research(ai_settings):
+            try:
+                notes = research.research(
+                    messages, provider, key, ai_settings,
+                    on_status=lambda text: self._events.put(
+                        _Event('status', active.request_id, {'text': text})))
+            except Exception:
+                notes = None
+            if notes:
+                current_messages = research.inject(notes, messages)
+        
         while True:
             if active.cancel.is_set():
                 self._events.put(_Event('cancelled', active.request_id, {}))
@@ -253,10 +266,17 @@ class ChatOrchestrator:
                     self._events.put(_Event('delta', active.request_id,
                                             {'text': delta}))
 
+            def on_reasoning(piece):
+                if active.cancel.is_set():
+                    return
+                self._events.put(_Event('reasoning', active.request_id,
+                                        {'text': piece}))
+
             try:
                 completion = provider.stream_chat(
                     current_messages, key, on_delta=on_delta,
-                    cancel_event=active.cancel, on_usage=note_usage)
+                    cancel_event=active.cancel, on_usage=note_usage,
+                    on_reasoning=on_reasoning)
             except ProviderError as exc:
                 if exc.code == 'cancelled' or active.cancel.is_set():
                     self._events.put(_Event('cancelled', active.request_id, {}))
@@ -371,6 +391,20 @@ class ChatOrchestrator:
             if active.cancel.is_set():
                 return
             self._emit(active.ctx, 'chat.delta',
+                       {'text': event.data.get('text', '')})
+            return
+        if event.kind == 'reasoning':
+            # 思维链增量：前端折叠面板显示，不进入正文缓冲。
+            if active.cancel.is_set():
+                return
+            self._emit(active.ctx, 'chat.reasoning',
+                       {'text': event.data.get('text', '')})
+            return
+        if event.kind == 'status':
+            # 联网检索进度等一次性提示；不改变请求的终态。
+            if active.cancel.is_set():
+                return
+            self._emit(active.ctx, 'chat.status',
                        {'text': event.data.get('text', '')})
             return
         # 终态事件：释放该请求的在途预算预留（幂等）。

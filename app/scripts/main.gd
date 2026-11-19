@@ -4,6 +4,7 @@ const AppSettings = preload("res://scripts/app_settings.gd")
 const ServiceClient = preload("res://scripts/service_client.gd")
 const SettingsWindow = preload("res://scripts/ui/settings_window.gd")
 const ChatWindow = preload("res://scripts/ui/chat_window.gd")
+const IslandWindow = preload("res://scripts/ui/island.gd")
 const EmotionPresenter = preload("res://scripts/state/emotion_presenter.gd")
 const TtsPlayer = preload("res://scripts/audio/tts_player.gd")
 const Hotkeys = preload("res://scripts/platform/hotkeys.gd")
@@ -61,6 +62,7 @@ var voice_group := {"enabled": true, "voice": "", "rate": 0, "volume": 70}
 var data_directory := ""
 var settings_window: Window
 var chat_window: Window
+var island_window: Window
 var emotion_presenter: Node
 var tts_player: Node
 var notice: AcceptDialog
@@ -100,6 +102,14 @@ var _chat_request_ms := -1
 ## The service answers it at once and the description arrives later as
 ## `vision.done` / `vision.error` under that same id.
 var _vision_pending := ""
+## Ticks of the last island.status poll. The island shows machine load, which
+## only the service can read; one request per second is the whole update loop.
+## Starting at -1000 makes the first visible frame poll immediately, so the
+## capsule shows a reading instead of `--` for its first second.
+var _island_poll_ms := -1000
+## Transport request id of the island.status in flight, or "" when none. A slow
+## sample must not stack one request on top of another.
+var _island_pending := ""
 ## Whether the in-flight request already had its one waiting attempt. Stopping
 ## after the first attempt keeps a cooled-down or silenced try from being
 ## retried — and the phrase file re-parsed — on every frame of a long stream.
@@ -172,6 +182,7 @@ func _ready() -> void:
 	# pet a full body height the moment it starts.
 	_ensure_motion_bounds()
 	_create_windows()
+	_open_island()
 	_apply_hotkeys(saved_settings)
 	# Settings may already have arrived during the startup wait, so the ready
 	# handshake itself cannot be relied on to trigger the start greeting.
@@ -233,6 +244,7 @@ func _process(delta: float) -> void:
 	_announce_chat_waiting()
 	_poll_wheel()
 	_flush_wheel_save()
+	_poll_island()
 	if _save_due > 0 and Time.get_ticks_msec() >= _save_due:
 		_save_due = 0
 		var patch := _placement_patch()
@@ -385,7 +397,55 @@ func _create_windows() -> void:
 	notice = AcceptDialog.new()
 	notice.title = "Pet3D"
 	add_child(notice)
+	island_window = IslandWindow.new()
+	island_window.visible = false
+	island_window.config_path = data_directory.path_join("island.json")
+	add_child(island_window)
+	island_window.position_settled.connect(_on_island_position_settled)
 	_on_service_status(client.state, client.detail)
+
+## One `island.status` per second while the island is on screen. The service
+## reads the counters; this only asks. A request already in flight is left
+## alone, so a slow sample can never queue up behind itself.
+func _poll_island() -> void:
+	if island_window == null or not island_window.visible:
+		return
+	if client == null or client.state != "ready":
+		return
+	if not _island_pending.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	if now - _island_poll_ms < 1000:
+		return
+	_island_poll_ms = now
+	_island_pending = client.request("island.status", {}, 5.0)
+	if _island_pending.is_empty():
+		island_window.apply_status({})
+
+## Feeds one status document to the island. The island never shows stale load
+## as current: a failed poll renders `--` for every metric.
+func _on_island_status(_id: String, type: String, payload: Dictionary) -> void:
+	_island_pending = ""
+	if island_window == null:
+		return
+	if type == "result":
+		island_window.apply_status(payload)
+	else:
+		island_window.apply_status({})
+
+
+func _on_island_position_settled(_position: Vector2i) -> void:
+	if island_window != null:
+		island_window.write_config(_utility_work_area())
+
+
+## Shows the island at its saved spot, or the default top-right corner on a
+## first run. Called from `_ready` after the work area is known.
+func _open_island() -> void:
+	if island_window == null or island_window.visible:
+		return
+	island_window.open(_utility_work_area())
+
 
 ## Mirrors autonomy bubbles onto the desktop. The chat window keeps its own copy
 ## in the message list; this only forwards the session signal it already reacts
@@ -868,6 +928,9 @@ func _on_request_finished(id: String, type: String, payload: Dictionary) -> void
 	# then reports the same terminal frame here via `request_finished`. The event
 	# side usually wins, but the order is not guaranteed, so both paths funnel into
 	# one handler that only acts while the id is still pending.
+	if not _island_pending.is_empty() and id == _island_pending:
+		_on_island_status(id, type, payload)
+		return
 	if not _vision_pending.is_empty() and id == _vision_pending:
 		_on_vision_event(id, type, payload)
 		return

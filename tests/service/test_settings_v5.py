@@ -41,6 +41,8 @@ def _v4_document():
     del document['island']
     # The v14 balance group did not exist in v4 either.
     del document['balance']
+    # The v15 features group did not exist yet either.
+    del document['features']
     del document['expression']['tone']
     del document['desktop']
     del document['behavior']
@@ -74,7 +76,7 @@ def _write(tmp_path, document):
 
 
 def test_default_document_and_fresh_store_validate(tmp_path):
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 15
     assert validate_document(deepcopy(DEFAULTS)) == DEFAULTS
     store = SettingsStore(tmp_path)
     assert store.settings == DEFAULTS
@@ -190,6 +192,8 @@ def _v5_document(with_voice=True):
     del document['island']
     # The v14 balance group did not exist in v5 either.
     del document['balance']
+    # The v15 features group did not exist yet either.
+    del document['features']
     del document['expression']['tone']
     del document['behavior']
     del document['performance']

@@ -372,7 +372,7 @@ def serve(directory, input_stream, output_stream, error_stream):
         try:
             scheduler = ProactiveScheduler(runtime, store, database)
             runtime.register_tick(scheduler.tick)
-            timers.register_tick(runtime, database)
+            timers.register_tick(runtime, database, store)
             # The island heartbeat exists, but samples only while the app keeps
             # asking: the sampler is created by the first island.status request,
             # and the hook does nothing until that happens.

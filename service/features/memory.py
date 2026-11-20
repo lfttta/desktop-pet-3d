@@ -14,6 +14,7 @@ import time
 from service.ai.budget import BudgetLedger
 from service.ai.embedding import EmbeddingClient, EmbeddingError
 from service.database import SUBJECT_USER_ID
+from service.feature_gate import module_enabled
 from service.memory import (compact, conflicts, embeddings, jobs,
                             search as memory_search, writer)
 from service.memory.store import MemoryStore, memory_summary
@@ -152,7 +153,14 @@ def _register_tick(database, memory_store, ctx):
         driver = ModelCompactDriver(settings_source, memory_store)
 
     def hook(now):
+        # The outbox is drained first and unconditionally: it holds writes that
+        # were already accepted, and losing them because the switch was flipped
+        # mid-flight would be a data loss rather than a settings change.
         writer.process_outbox(memory_store)
+        if not module_enabled(settings_source, NAME):
+            # Everything below schedules new work (compaction jobs, model
+            # compaction) — that is what a switch-off is meant to stop.
+            return
         stamp = now if isinstance(now, (int, float)) and not isinstance(now, bool) \
             else time.monotonic()
         if state['at'] is not None and stamp - state['at'] < TICK_INTERVAL_SECONDS:

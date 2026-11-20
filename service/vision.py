@@ -39,6 +39,7 @@ import zlib
 from service.ai.budget import BudgetLedger, reservation
 from service.ai.circuit import CircuitBreaker
 from service.ai.provider import OpenAICompatibleProvider, ProviderError
+from service.feature_gate import module_enabled
 from service.protocol import ProtocolError
 from service.secrets import SecretsError, load_key_for
 from service.settings import (VISION_DEFAULTS, VISION_MAX_DIMENSION_RANGE,
@@ -640,6 +641,12 @@ class VisionService:
         self.poll()
         if self._closed:
             return
+        # A switched-off 识屏 module must not capture either. The command gate
+        # already refuses `vision.analyze`; this is the tick half of the same
+        # switch, and without it the page would claim the background stopped
+        # while screenshots kept being taken.
+        if not module_enabled(self.store, NAME):
+            return
         moment = float(self.clock())
         last = self._last_proactive_check
         if last is not None and moment - last < PROACTIVE_CHECK_SECONDS:
@@ -758,6 +765,11 @@ class VisionService:
         ai_settings = result.get('ai_settings') or {}
         ctx = result.get('ctx')
         self._note_gate(result)
+        # A proactive line still in flight when 识屏 was switched off must not
+        # surface afterwards. A `command` result is left alone: the user asked
+        # for it explicitly and paid for it, so the answer belongs to them.
+        if result.get('source') == 'proactive' and not module_enabled(self.store, NAME):
+            return
         if kind == 'done':
             usage = self.budget.record(result['request_id'], result.get('model', ''),
                                        result.get('usage') or {}, ai_settings)

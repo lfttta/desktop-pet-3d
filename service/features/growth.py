@@ -11,6 +11,7 @@ asks to unlock them.
 import sqlite3
 import time
 
+from service.feature_gate import module_enabled
 from service.protocol import ProtocolError
 from service.settings import ValidationError
 from service.state import character, growth as growth_state
@@ -56,6 +57,8 @@ def register_tick(ctx, store=None):
     state = {'at': None}
 
     def hook(now):
+        if settings_source is not None and not module_enabled(settings_source, NAME):
+            return
         config = _growth_settings(settings_source)
         if not config.get('enabled'):
             return

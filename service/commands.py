@@ -7,6 +7,7 @@ transport loop and error envelopes stay unchanged.
 """
 
 from service import PROTOCOL_VERSION, SERVICE_VERSION, vision
+from service.feature_gate import enabled_modules
 from service.features import (ai, autonomy, capabilities, chat, desktop, diag, expression,
                               growth, island, memory, state, timers, usage, voice)
 from service.persona import public_catalog
@@ -55,7 +56,7 @@ def _hello(request, store, ctx):
         'service_version': SERVICE_VERSION,
         'settings': store.settings,
         'warnings': store.warnings,
-        'features': capabilities(),
+        'features': _advertised_capabilities(store),
         'personas': public_catalog(),
     }
 
@@ -112,11 +113,90 @@ def _is_reserved(command):
                for prefix in RESERVED_PREFIXES)
 
 
+#: Commands whose module id is not the command's first segment. Everything else
+#: is matched by prefix, which is enough because every feature registers its
+#: commands under its own name except for these.
+#:
+#: `ai.*` commands manage the provider configuration every chat depends on, so
+#: they belong to no switchable module: turning "chat" off must not lock the user
+#: out of editing the key they will need when they turn it back on.
+_COMMAND_MODULES = {
+    'tts.synthesize': 'voice',
+    'vision.analyze': 'vision',
+    'timer.set': 'timers', 'timer.list': 'timers', 'timer.cancel': 'timers',
+    'personality.lock': 'growth',
+}
+#: Prefixes that are never gated by a module switch.
+_UNGATED_PREFIXES = ('ai.', 'settings.', 'persona.')
+#: Dotless commands that are never gated. Without this they would be read as
+#: "the `hello` module", and switching every module off would also refuse
+#: `hello` and `shutdown` — the transport could no longer start or stop.
+_UNGATED_COMMANDS = frozenset({'hello', 'shutdown'})
+
+
+def module_for(command):
+    """The feature module that owns one command, or ``None``.
+
+    Used by the dispatch gate: a switched-off module must not answer even though
+    its handler is still in the table. The table is static — rebuilding it from a
+    settings document at import time would make the service unstartable with a
+    broken config — so the check happens per request instead.
+    """
+    if not isinstance(command, str) or not command:
+        return None
+    if command in _UNGATED_COMMANDS:
+        return None
+    if command in _COMMAND_MODULES:
+        return _COMMAND_MODULES[command]
+    if command.startswith(_UNGATED_PREFIXES):
+        return None
+    head = command.split('.', 1)[0]
+    return head or None
+
+
+def _enabled_modules(store):
+    """The module ids the user left switched on, or ``None`` when unconstrained."""
+    return enabled_modules(store)
+
+
+def _advertised_capabilities(store):
+    """The capability table, with switched-off modules marked unavailable.
+
+    They stay listed rather than disappearing: the app renders "switched off in
+    settings" differently from "not supported here", and a vanished entry cannot
+    tell the user which of those it is.
+    """
+    table = capabilities()
+    enabled = _enabled_modules(store)
+    if enabled is None:
+        return table
+    for name, entry in table.items():
+        if name not in enabled:
+            table[name] = {'available': False,
+                           'reason': '在设置里已关闭该功能。',
+                           'commands': entry.get('commands', [])}
+    return table
+
+
 def dispatch(request, store, ctx=None):
     context = _NullContext() if ctx is None else ctx
-    handler = HANDLERS.get(request['type'])
+    command = request['type']
+    handler = HANDLERS.get(command)
     if handler is not None:
+        # A switched-off module stops answering. `module_for` already exempts the
+        # transport commands and the settings/persona editors, so a user can
+        # always switch a module back on.
+        module = module_for(command)
+        enabled = _enabled_modules(store)
+        if enabled is not None and module is not None and module not in enabled:
+            raise ProtocolError(
+                'feature_disabled',
+                'The %s feature is switched off in settings.' % module,
+                request['id'])
         return handler(request, store, context)
-    if _is_reserved(request['type']):
+    # Reserved-but-unimplemented commands answer "not available" regardless of
+    # feature switches: they were never wired to a module, so a module gate has
+    # nothing to say about them.
+    if _is_reserved(command):
         return _not_available(request, store, context)
     raise ProtocolError('unknown_command', 'Unknown command.', request['id'])

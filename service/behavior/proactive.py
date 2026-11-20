@@ -29,6 +29,7 @@ from service.ai.provider import OpenAICompatibleProvider
 from service.behavior import budget
 from service.database import SUBJECT_USER_ID
 from service.expression import phrases
+from service.feature_gate import enabled_modules
 from service.memory.policy import similarity
 from service.secrets import load_key_for
 
@@ -303,6 +304,8 @@ class ProactiveScheduler:
         self._last_attempt = instant
 
         settings = self._settings()
+        if self._module_off(settings, 'autonomy', 'expression'):
+            return
         if not self._speaking_enabled(settings):
             return
         policy = self._current_policy(settings, moment)
@@ -349,6 +352,19 @@ class ProactiveScheduler:
     def _settings(self):
         settings = getattr(self.store, 'settings', None)
         return settings if isinstance(settings, dict) else {}
+
+    def _module_off(self, settings, *modules):
+        """True when the user switched any of ``modules`` off.
+
+        The dispatch gate already refuses the commands, but the scheduler is a
+        tick hook and would keep posting bubbles after the switch was flipped.
+        Checking here is what makes the 功能 page's promise ("后台能力一起停用")
+        true rather than merely true of the request path.
+        """
+        enabled = enabled_modules(self.store)
+        if enabled is None:
+            return False
+        return any(module not in enabled for module in modules)
 
     @staticmethod
     def _speaking_enabled(settings):
@@ -700,6 +716,11 @@ class ProactiveScheduler:
             # usage even if every later gate drops the line.
             self._record_usage(result, settings)
         if not self._speaking_enabled(settings):
+            return
+        # A result that was already on its way when the user flipped the switch
+        # must not appear afterwards: stopping the scheduler alone would still
+        # let one queued line through, and the switch is supposed to be silent.
+        if self._module_off(settings, 'autonomy', 'expression'):
             return
         text = None
         if cloud:

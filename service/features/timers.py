@@ -11,6 +11,7 @@ failure is logged instead of escaping the tick loop.
 from datetime import datetime, timedelta, timezone
 import sqlite3
 
+from service.feature_gate import module_enabled
 from service.protocol import ProtocolError
 
 NAME = 'timers'
@@ -162,12 +163,20 @@ def tick(runtime, database, now=None):
     return len(due)
 
 
-def register_tick(runtime, database):
-    """Attach the due check to a runtime heartbeat; returns the hook."""
+def register_tick(runtime, database, store=None):
+    """Attach the due check to a runtime heartbeat; returns the hook.
+
+    ``store`` is optional so an existing caller keeps working, but without it
+    the hook cannot see the module switch. Pass it in from the runtime so
+    switching 提醒 off really stops the reminders instead of only refusing
+    ``timer.set``.
+    """
     if database is None:
         return None
 
     def hook(_now):
+        if store is not None and not module_enabled(store, NAME):
+            return
         # The runtime heartbeat passes a monotonic float; reminders compare
         # against wall-clock time so they survive restarts and clock format.
         tick(runtime, database)

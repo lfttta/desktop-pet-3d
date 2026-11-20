@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -190,6 +190,25 @@ VISION_DEFAULTS = {
 PRIVACY_DEFAULTS = {
     'log_prompts': False,
 }
+# Which feature modules are switched on. This is a *module existence* switch, not
+# a behaviour preference: a disabled module stops advertising its commands and
+# stops answering them, so the app can hide the surfaces it owns. The per-feature
+# `enabled` keys inside each group stay separate on purpose — "the weather exists"
+# and "the weather may bubble on its own" are different questions, and merging
+# them was the one thing the reference implementation got confusing enough to
+# document twice.
+#
+# Every module ships on except the ones that cost money or read the screen.
+FEATURE_IDS = ('chat', 'memory', 'state', 'expression', 'growth', 'timers',
+               'usage', 'diag', 'desktop', 'voice', 'vision', 'island',
+               'autonomy')
+FEATURES_DEFAULTS = {
+    # Every module ships on. Each one already carries its own `enabled` switch
+    # for its *behaviour* — vision.enabled, autonomy.enabled, voice.enabled — so
+    # this list is only "may this module answer at all". Defaulting any of them
+    # off would make a fresh install silently lose a capability it documents.
+    'enabled': list(FEATURE_IDS),
+}
 # Balance and service status. Kept in its own group rather than inside `island`
 # because the refresh policy and the tier wording are about the account, not about
 # the capsule: the same numbers drive the balance bubble, the card and the capsule.
@@ -318,6 +337,7 @@ GROUP_DEFAULTS = {
     'vision': VISION_DEFAULTS,
     'island': ISLAND_DEFAULTS,
     'balance': BALANCE_DEFAULTS,
+    'features': FEATURES_DEFAULTS,
 }
 DEFAULTS = {
     'schema_version': SCHEMA_VERSION, 'character_id': 'godette',
@@ -576,6 +596,8 @@ def _group(name, value, partial):
             result[key] = _validate_island(key, item, partial)
         elif name == 'balance':
             result[key] = _validate_balance(key, item, partial)
+        elif name == 'features':
+            result[key] = _validate_features(key, item, partial)
         else:
             result[key] = _boolean(item)
     if name == 'ai' and not partial:
@@ -973,6 +995,28 @@ def _island_metrics(value, partial):
     return result
 
 
+def _validate_features(key, value, partial):
+    """The enabled-module list: known ids only, de-duplicated, order preserved.
+
+    An unknown id is rejected rather than dropped, for the same reason the island
+    metric list rejects one: a setting that never takes effect and cannot explain
+    itself is worse than a save that fails loudly.
+    """
+    if key != 'enabled':
+        raise ValidationError('unsupported features setting')
+    if type(value) is not list:
+        raise ValidationError('features.enabled must be a list of module ids')
+    result = []
+    for item in value:
+        if type(item) is not str or item not in FEATURE_IDS:
+            raise ValidationError(
+                'features.enabled may only contain ' + ', '.join(FEATURE_IDS))
+        if item in result:
+            continue
+        result.append(item)
+    return result
+
+
 def _validate_balance(key, value, partial):
     if key == 'refresh_minutes':
         return _integer(value, *BALANCE_REFRESH_RANGE)
@@ -1144,6 +1188,8 @@ V11_TOP_LEVEL_KEYS = _V11_KEYS
 #: does not exist yet.
 #: A v13 file carries the island group but not the v14 balance group.
 V13_TOP_LEVEL_KEYS = _V11_KEYS | {'island'}
+#: A v14 file carries island and balance but not the v15 features group.
+V14_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance'}
 V12_TOP_LEVEL_KEYS = _V11_KEYS
 
 
@@ -1188,7 +1234,7 @@ def _add_missing_groups(document):
     migrated = deepcopy(document)
     migrated['schema_version'] = SCHEMA_VERSION
     for name in ('voice', 'behavior', 'performance', 'bubble', 'greeting',
-                 'hotkeys', 'vision', 'island', 'balance'):
+                 'hotkeys', 'vision', 'island', 'balance', 'features'):
         migrated.setdefault(name, deepcopy(GROUP_DEFAULTS[name]))
     expression = migrated.get('expression')
     if type(expression) is dict:
@@ -1343,7 +1389,10 @@ def migrate_document(document):
         return _upgrade_v11(document), True
     if (document.get('schema_version') == 13
             and document.keys() == V13_TOP_LEVEL_KEYS):
-        # v14 only adds the balance group; `_add_missing_groups` fills it.
+        return _upgrade_v11(document), True
+    if (document.get('schema_version') == 14
+            and document.keys() == V14_TOP_LEVEL_KEYS):
+        # v15 only adds the features group; `_add_missing_groups` fills it.
         return _upgrade_v11(document), True
     return document, False
 

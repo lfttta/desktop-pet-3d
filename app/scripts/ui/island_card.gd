@@ -169,11 +169,16 @@ func refresh() -> void:
 	_clear()
 	var rows := metric_rows()
 	_card_width = card_width(rows)
-	_card_height = card_height(rows)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", 10)
 	panel.add_child(column)
 	_column_nodes(column, rows)
+	# Ask the tree how tall it is instead of predicting it from font metrics. A
+	# prediction is always slightly off somewhere (a separator, a button's own
+	# minimum, a label's line spacing) and being short clips the bottom — which is
+	# the action row. The width is still declared: that is what keeps a changing
+	# reading from resizing the card.
+	_card_height = maxi(1, int(ceil(panel.get_combined_minimum_size().y)))
 	size = Vector2i(_card_width, _card_height)
 	if visible:
 		_arm_auto_collapse()
@@ -449,6 +454,10 @@ func column_widths(rows: Array) -> Array:
 
 
 ## The card's height: the sum of its measured parts plus the two margins.
+## The height a card with these rows would need, without building it.
+##
+## `refresh` measures the real tree; this estimate exists for callers that only
+## want to reserve space. It is a lower bound, so a card sized by it never clips.
 func card_height(rows: Array) -> int:
 	_ensure_nodes()
 	var overview := _font_height(TITLE_FONT_SIZE) + 3 \

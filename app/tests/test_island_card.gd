@@ -204,6 +204,28 @@ func _test_regions() -> void:
 	check(card.metric_rows().size() == 4,
 		"with no metric list the card falls back to the default four")
 
+	# The declared height has to cover what the tree really needs, or the panel
+	# clips its bottom — and the bottom is the action row.
+	await _assert_height_fits(card)
+	card.status = {
+		"sampled_at": 0.0,
+		"metrics": ["cpu", "mem", "network", "gpu"],
+		"segments": {
+			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
+				"label": "CPU", "reason": "", "sampled_at": 0.0},
+			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
+				"label": "内存", "reason": "", "sampled_at": 0.0},
+			"network": {"id": "network", "state": "ok", "text": "↓   1K ↑ 342K  23ms",
+				"max_text": "↓1023M ↑1023M 999ms", "label": "", "reason": "",
+				"sampled_at": 0.0},
+			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
+				"label": "GPU", "reason": "", "sampled_at": 0.0},
+		},
+	}
+	card.last_message = "一条较长的最近回复，用来确认消息区占住了它声明的那几行"
+	card.refresh()
+	await _assert_height_fits(card)
+
 	# Re-opening with unchanged content must not rebuild the tree: `main` calls
 	# `open_at` once a second, and a rebuild destroys an in-flight button press.
 	#
@@ -233,6 +255,20 @@ func _test_regions() -> void:
 	check(card.panel.get_child(0) != tree_after_close,
 		"a reopen after close rebuilds the tree")
 	card.free()
+
+
+## The declared height must cover the content the card really built.
+##
+## `card_height` predicts a height from font metrics; Godot then lays the tree
+## out. If the prediction is short the panel clips its bottom, and the bottom is
+## the action row — the whole point of the card.
+func _assert_height_fits(card: Object) -> void:
+	await process_frame
+	var declared: int = card.size.y
+	var needed: int = card.panel.get_combined_minimum_size().y
+	check(needed <= declared,
+		"the declared height covers the built content (declared %d, needs %d)"
+		% [declared, needed])
 
 
 # -- actions --------------------------------------------------------------

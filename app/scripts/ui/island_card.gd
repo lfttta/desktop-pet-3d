@@ -87,12 +87,18 @@ var status_word := "空闲"
 var primary_text := "09:05"
 var tier_text := ""
 var last_message := ""
+## Metric ids the capsule folded into its `+N` chip. Their rows are still listed
+## (the chip promises they are in here) and are marked as folded.
+var folded_ids: Array = []
 var measure_text: Callable = Callable()
 var now_ms: Callable = Callable()
 
 var _auto_collapse_due := 0
 var _card_width := CARD_WIDTH
 var _card_height := 0
+## Signature of the contents currently built, so a re-`open_at` with unchanged
+## content does not tear the tree down.
+var _last_signature := ""
 
 
 func _init() -> void:
@@ -159,6 +165,7 @@ func _clear() -> void:
 ## and a frozen value there would be worse than no card.
 func refresh() -> void:
 	_ensure_nodes()
+	_last_signature = _content_signature()
 	_clear()
 	var rows := metric_rows()
 	_card_width = card_width(rows)
@@ -318,14 +325,17 @@ func metric_rows() -> Array:
 		var state := String(entry.get("state", "unknown"))
 		var detail := ""
 		var note := ""
+		var folded := folded_ids.has(id)
 		if state == "ok":
 			var unit := String(UNIT_FULL.get(id, ""))
 			var age := _age_text(float(entry.get("sampled_at", 0.0)))
 			detail = "%s · %s · %s" % [unit, SOURCE_TEXT, age]
-			if bool(entry.get("folded", false)):
+			if folded:
+				# The value is live but the capsule cannot show it; saying so keeps
+				# the row from looking identical to a row that is on the capsule.
 				detail = "已折叠 · " + age
 		elif state == "sampling":
-			detail = "采样中"
+			detail = "已折叠 · 采样中" if folded else "采样中"
 		elif state == "unsupported":
 			# An unsupported capability gets a row too, with its reason: it is
 			# the one place the user can learn why a segment is missing.
@@ -356,6 +366,14 @@ func _age_text(sampled_at: float) -> String:
 	if elapsed < 3600.0:
 		return "%d 分钟前" % int(elapsed / 60.0)
 	return "%d 小时前" % int(elapsed / 3600.0)
+
+
+## A plain string copy of an id list, for the content signature.
+func _string_list(values: Array) -> Array:
+	var result: Array = []
+	for value in values:
+		result.append(String(value))
+	return result
 
 
 func _measure(text: String, font_size: int) -> float:
@@ -462,9 +480,16 @@ func _font_height(font_size: int) -> int:
 ## Shows the card under the capsule. `capsule_rect` is the capsule's current
 ## screen rect; `work` is the work area, so the card can flip above the capsule
 ## when there is no room below.
+##
+## Re-entrant on purpose: `main` calls it once per second while the card is open
+## so the numbers stay live. Only the geometry is re-applied every time; the
+## contents are rebuilt only when the rendered content actually differs, because
+## tearing the tree down and rebuilding it once a second destroys any in-flight
+## button press and makes the whole card flicker.
 func open_at(capsule_rect: Rect2i, work: Rect2i) -> void:
 	_ensure_nodes()
-	refresh()
+	if not visible or _content_signature() != _last_signature:
+		refresh()
 	var rect := card_rect_for(capsule_rect, Vector2i(_card_width, _card_height), work)
 	position = rect.position
 	size = rect.size
@@ -472,9 +497,30 @@ func open_at(capsule_rect: Rect2i, work: Rect2i) -> void:
 	_arm_auto_collapse()
 
 
+## Everything the card's contents depend on, as one comparable string. The clock
+## and the ages are deliberately absent: they change every second and would make
+## the signature useless, so an open card's ages simply hold until its next
+## real update.
+func _content_signature() -> String:
+	var parts: Array = [primary_text, tier_text, status_word,
+		"1" if pet_visible else "0", last_message,
+		",".join(PackedStringArray(_string_list(folded_ids)))]
+	var rows := metric_rows()
+	for row in rows:
+		parts.append("%s|%s|%s|%s" % [String(row.get("value", "")),
+			String(row.get("detail", "")), String(row.get("note", "")),
+			String(row.get("name", ""))])
+	return "\u0001".join(parts)
+
+
 ## Hides the card. Safe to call when it is already hidden.
+##
+## The signature is cleared so the next `open_at` always rebuilds: the tree was
+## left in place while hidden, and any state that changed meanwhile (a new reply,
+## a new reading) must not be skipped because the signature happens to match.
 func close() -> void:
 	_auto_collapse_due = 0
+	_last_signature = ""
 	visible = false
 
 
@@ -534,10 +580,13 @@ func _on_mouse_exited() -> void:
 
 func _on_action(action: String) -> void:
 	action_requested.emit(action)
-	if action != "toggle_pet":
-		# The pet toggle leaves the card in place so the user sees the state
-		# change; opening chat or settings covers the card, so it closes.
-		close()
-	else:
-		# The button's own label flips, which is the visible confirmation.
+	if action == "toggle_pet":
+		# The button's own label is the visible confirmation, so the state it
+		# reads has to flip here: `main` calls back into `open_at`, which would
+		# otherwise see an unchanged signature and skip the rebuild.
+		pet_visible = not pet_visible
+		status_word = "空闲" if pet_visible else "桌宠已隐藏"
 		refresh()
+		return
+	# Opening chat or settings covers the card, so it closes.
+	close()

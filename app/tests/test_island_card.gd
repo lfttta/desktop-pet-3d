@@ -179,6 +179,15 @@ func _test_regions() -> void:
 	check(String(rows[4].get("value", "")) == "--",
 		"an unsupported segment shows the placeholder, not a number")
 
+	# The chip on the capsule is a promise that the folded segments are in here.
+	card.folded_ids = ["gpu"]
+	rows = card.metric_rows()
+	check(String(rows[3].get("detail", "")).begins_with("已折叠"),
+		"a folded segment is marked as folded, got %s" % rows[3].get("detail"))
+	check(String(rows[0].get("detail", "")).contains("本机采样"),
+		"an unfolded segment keeps its full detail")
+	card.folded_ids = []
+
 	# The message region falls back to its placeholder.
 	check(card.last_message.is_empty(), "an empty message field is the default")
 
@@ -194,6 +203,35 @@ func _test_regions() -> void:
 	check(card.panel.get_child_count() == 1, "an empty status still builds the card")
 	check(card.metric_rows().size() == 4,
 		"with no metric list the card falls back to the default four")
+
+	# Re-opening with unchanged content must not rebuild the tree: `main` calls
+	# `open_at` once a second, and a rebuild destroys an in-flight button press.
+	#
+	# The card has to be visible for that: `open_at` rebuilds unconditionally on a
+	# first open, which is correct — there is nothing on screen to preserve yet.
+	card.status = {"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "12%",
+		"max_text": "888", "label": "CPU", "reason": "", "sampled_at": 0.0}}}
+	card.primary_text = "09:05"
+	card.refresh()
+	card.visible = true
+	var tree_before: Node = card.panel.get_child(0)
+	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
+	check(card.panel.get_child(0) == tree_before,
+		"an unchanged open_at keeps the same node tree (before=%d after=%d)"
+		% [tree_before.get_instance_id(), card.panel.get_child(0).get_instance_id()])
+	# A changed value does rebuild it.
+	card.status = {"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "99%",
+		"max_text": "888", "label": "CPU", "reason": "", "sampled_at": 0.0}}}
+	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
+	check(card.panel.get_child(0) != tree_before,
+		"a changed reading rebuilds the tree")
+	# Closing clears the signature, so a reopen always rebuilds even if the
+	# contents happen to match what was on screen before.
+	card.close()
+	var tree_after_close: Node = card.panel.get_child(0)
+	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
+	check(card.panel.get_child(0) != tree_after_close,
+		"a reopen after close rebuilds the tree")
 	card.free()
 
 

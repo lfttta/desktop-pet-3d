@@ -53,6 +53,7 @@ func _run() -> void:
 	_test_anchored_x()
 	_test_dock_edges()
 	await _test_dock_enter_and_slide_out()
+	await _test_dock_back_after_pointer_leaves()
 	await _test_drag_threshold_and_click()
 	await _test_drag_persistence()
 	await _test_config_round_trip()
@@ -469,9 +470,57 @@ func _test_dock_enter_and_slide_out() -> void:
 	island.free()
 
 
+## A slid-out strip must fold back on its own once the pointer leaves.
+##
+## The event that used to be relied on (`mouse_exited`) fires on the capsule, and
+## by then the capsule has moved away from where the pointer is — so no second
+## event ever arrives and the peek stayed open forever. The fold is therefore
+## driven by `_process`, and this test pins that.
+func _test_dock_back_after_pointer_leaves() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+
+	island._enter_dock("top", work)
+	var strip := island._strip_rect
+	check(strip.size.y == Island.STRIP_THICKNESS,
+		"entering a dock records the strip rect, got %s" % [strip])
+
+	# Hovering the strip slides the capsule out and arms the peek.
+	island._hover_peek = true
+	island._slide_out()
+	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
+		"the slid-out capsule is full height again")
+	check(island._strip_rect == strip,
+		"the slide-out keeps the strip's true rect for the hover test")
+
+	# The hover zone is a predicate over both rects: headless has no pointer, so
+	# the real predicate answers false, which is what the fold path needs.
+	check(not island._cursor_in_hover_zone(),
+		"with no pointer over either rect the hover zone is empty")
+	# With no pointer in either rect, the first `_process` arms the deadline.
+	island._dock_back_due = 0
+	island._process(0.016)
+	check(island._dock_back_due > 0,
+		"a pending peek arms its fold deadline")
+	check(island._hover_peek, "the peek is still open while the deadline runs")
+
+	# Jumping past the deadline folds the capsule back into the strip.
+	island._dock_back_due = Time.get_ticks_msec() - 1
+	island._process(0.016)
+	check(not island._hover_peek, "the peek closes once the deadline passes")
+	check(island.size.y == Island.STRIP_THICKNESS,
+		"the closed peek is a strip again, got %d" % island.size.y)
+	check(island.position == strip.position, "the strip returns to its own place")
+	island.free()
+
+
 # -- drag and click -------------------------------------------------------
-
-
 func _test_drag_threshold_and_click() -> void:
 	var island := Island.new()
 	island.measure_text = fake_measure
@@ -497,9 +546,13 @@ func _test_drag_threshold_and_click() -> void:
 	check(island.position == origin, "a click does not move the island")
 
 	# Passing the threshold turns the press into a drag.
+	var drags: Array = []
+	island.drag_started.connect(func(): drags.append(true))
 	island.begin_drag(island.position + Vector2i(20, 20))
 	island.drag_to(island.position + Vector2i(20, 20) + Vector2i(Island.DRAG_THRESHOLD + 5, 0))
 	check(island.is_dragging(), "passing the threshold starts a drag")
+	check(drags.size() == 1,
+		"a drag announces itself once so the card can close, got %d" % drags.size())
 	check(island.end_drag(work), "a drag is reported as a drag")
 	check(clicks.size() == 1, "a drag does not also count as a click")
 
@@ -635,8 +688,34 @@ func _test_settings_group() -> void:
 	var primary: Dictionary = _find_segment(island, "primary")
 	check(String(primary.get("text", "")) == "专注中",
 		"the custom primary renders the configured text, got %s" % primary.get("text"))
+	# The custom primary renders the configured text, got %s
 	check(int(primary.get("elide_px", 0)) == Island.PRIMARY_ELIDE_PX,
 		"only the custom primary text is elidable")
+
+	# The clock only re-renders when the primary text actually changes: the row is
+	# not rebuilt 1440 times a day for a tier line whose boundary is four hours out.
+	island.apply_settings({"info_mode": "balance_tier"})
+	island.now_clock = func(): return {"hour": 10, "minute": 0, "weekday": 1}
+	island._last_clock_key = ""
+	island._render_clock()
+	var key_after_first := island._last_clock_key
+	check(key_after_first == "高峰 → 12:00",
+		"the clock key is the rendered tier line, got %s" % key_after_first)
+	island.now_clock = func(): return {"hour": 10, "minute": 30, "weekday": 1}
+	island._render_clock()
+	check(island._last_clock_key == key_after_first,
+		"a new minute inside the same window does not change the key")
+
+	# In the plain clock mode the key is the time, so a minute does change it.
+	island.apply_settings({"info_mode": "time"})
+	island.now_clock = func(): return {"hour": 10, "minute": 0, "weekday": 1}
+	island._last_clock_key = ""
+	island._render_clock()
+	check(island._last_clock_key == "10:00", "the clock key is the time itself")
+	island.now_clock = func(): return {"hour": 10, "minute": 1, "weekday": 1}
+	island._render_clock()
+	check(island._last_clock_key == "10:01",
+		"a new minute changes the key in clock mode")
 
 	# A group missing keys falls back to defaults instead of crashing.
 	island.apply_settings({})

@@ -26,6 +26,11 @@ var _settings: Dictionary = {}
 var _persona_display := "Godette"
 var _active_assistant: Label
 var _last_user_text := ""
+## The most recent settled assistant reply, or "" before the first one. Public
+## because the island card mirrors it: the card is a glance surface and its
+## "最近消息" line is exactly this text, clipped. The chat window owns it rather
+## than the card so both surfaces can never disagree.
+var last_reply := ""
 var _streaming := false
 var _last_retryable := false
 var _chat_blocked := false
@@ -267,6 +272,7 @@ func _on_delta(text: String) -> void:
 	_scroll_to_bottom()
 
 func _on_assistant_message(text: String) -> void:
+	last_reply = text
 	if _active_assistant != null:
 		_active_assistant.text = _persona_display + "：" + text
 		_active_assistant = null

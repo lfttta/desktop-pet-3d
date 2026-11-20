@@ -117,9 +117,10 @@ var _island_pending := ""
 ## Ticks of the last island.balance poll, and the request id in flight.
 ##
 ## The balance costs a network round trip, so it is polled far less often than
-## the local counters: every five minutes while the balance is on screen, plus
-## once right after a settings change switches the primary segment to it.
-var _island_balance_ms := -1
+## the local counters: every five minutes while the balance is on screen. The
+## deadline starts at 0 so the first request goes out immediately instead of
+## waiting out a full interval on a fresh switch to the balance segment.
+var _island_balance_due := 0
 var _island_balance_pending := ""
 const ISLAND_BALANCE_INTERVAL_MS := 300000
 ## Whether the in-flight request already had its one waiting attempt. Stopping
@@ -236,7 +237,10 @@ func _build_world() -> void:
 
 func _load_characters() -> void:
 	super._load_characters()
-	options["character"] = "0"
+	# The desktop entry defaults to the packaged character; an explicit
+	# --character=<index> selects a dev-only catalog entry (nailong).
+	if not options.has("character"):
+		options["character"] = "0"
 
 func _change_character(index: int) -> void:
 	super._change_character(index)
@@ -415,6 +419,7 @@ func _create_windows() -> void:
 	add_child(island_window)
 	island_window.position_settled.connect(_on_island_position_settled)
 	island_window.clicked.connect(_on_island_clicked)
+	island_window.drag_started.connect(_on_island_drag_started)
 	island_window.metrics_changed.connect(_on_island_metrics_changed)
 	island_window.dock_edge_changed.connect(_on_island_dock_edge_changed)
 	island_card = IslandCard.new()
@@ -438,9 +443,13 @@ func _poll_island() -> void:
 		if _island_pending.is_empty():
 			island_window.apply_status({})
 	# The balance is only worth a round trip while it is the primary segment.
+	#
+	# The interval check is `>=` against a deadline that starts at 0, not against
+	# a "never polled" sentinel: `now` at startup is a few thousand ms, so the
+	# first request has to be forced by a deadline already in the past.
 	if String(island_window.info_mode) == "balance" and _island_balance_pending.is_empty() \
-			and now - _island_balance_ms >= ISLAND_BALANCE_INTERVAL_MS:
-		_island_balance_ms = now
+			and now >= _island_balance_due:
+		_island_balance_due = now + ISLAND_BALANCE_INTERVAL_MS
 		_island_balance_pending = client.request("island.balance", {}, 15.0)
 		if _island_balance_pending.is_empty():
 			island_window.apply_balance({"ok": false, "message": "后台服务未连接"})
@@ -492,18 +501,26 @@ func _open_island_card() -> void:
 	if island_card == null or island_window == null:
 		return
 	island_card.status = island_window.status
+	island_card.folded_ids = island_window.folded_ids()
 	island_card.capsule_width = island_window.size.x
 	island_card.pet_visible = not hidden
 	var primary: Dictionary = island_window.find_primary()
 	island_card.primary_text = String(primary.get("text", "--"))
 	island_card.tier_text = island_window.tier_line()
 	island_card.status_word = "桌宠已隐藏" if hidden else "空闲"
-	# The card's message line stays empty until the chat window exposes its last
-	# assistant line; reading a private field by reflection is not something this
-	# project does, and an empty line renders as "（暂无最近消息）".
-	island_card.last_message = ""
+	# The card's last-message line mirrors the chat window's most recent settled
+	# reply. An empty line renders as its own placeholder, which is honest before
+	# the first turn.
+	island_card.last_message = chat_window.last_reply if chat_window != null else ""
 	island_card.open_at(Rect2i(island_window.position, island_window.size),
 		_utility_work_area())
+
+
+## A drag takes the card down: the user is placing the capsule, and a card
+## hovering beside it would cover the drop target and be left behind anyway.
+func _on_island_drag_started() -> void:
+	if island_card != null:
+		island_card.close()
 
 
 ## Routes the card's three buttons to the same handlers the tray uses.
@@ -530,10 +547,11 @@ func _refresh_island_card() -> void:
 	if island_card == null or island_window == null or not island_card.visible:
 		return
 	island_card.status = island_window.status
+	island_card.folded_ids = island_window.folded_ids()
 	island_card.capsule_width = island_window.size.x
-	if island_card != null:
-		island_card.open_at(Rect2i(island_window.position, island_window.size),
-			_utility_work_area())
+	island_card.last_message = chat_window.last_reply if chat_window != null else ""
+	island_card.open_at(Rect2i(island_window.position, island_window.size),
+		_utility_work_area())
 
 
 func _on_island_dock_edge_changed(edge: String) -> void:
@@ -1039,9 +1057,10 @@ func _apply_island_settings() -> void:
 		group = {}
 	island_window.apply_settings(group)
 	# A switch to the balance segment needs a reading immediately; otherwise the
-	# primary line sits on `余额 --` until the next five-minute poll.
+	# primary line sits on `余额 --` until the next five-minute poll. Pulling the
+	# deadline into the past is what makes the very next tick ask.
 	if String(island_window.info_mode) == "balance" and _island_balance_pending.is_empty():
-		_island_balance_ms = -1
+		_island_balance_due = 0
 	if not bool(group.get("enabled", true)):
 		island_window.visible = false
 

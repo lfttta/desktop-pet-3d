@@ -67,7 +67,7 @@ def test_replace_failure_preserves_last_success_and_cleans_temp(tmp_path, monkey
 
 def test_stage2_character_catalog_is_the_validation_source(tmp_path):
     from service.settings import SettingsStore, ALLOWED_CHARACTER_IDS
-    assert ALLOWED_CHARACTER_IDS == frozenset({'godette', 'nailong'})
+    assert ALLOWED_CHARACTER_IDS == frozenset({'godette'})
     store = SettingsStore(tmp_path)
     assert store.update({'character_id': 'godette'})['character_id'] == 'godette'
 

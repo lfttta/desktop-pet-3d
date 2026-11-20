@@ -34,6 +34,10 @@ signal dock_edge_changed(edge: String)
 ## Emitted for a single click that was not a drag. The owner routes it: open the
 ## card, or toggle the pet, depending on the user's `click_action`.
 signal clicked()
+## Emitted when a press becomes a drag, before the window starts moving. The
+## owner uses it to dismiss the card: a card floating over a moving capsule would
+## be left behind and would cover the drop target.
+signal drag_started()
 
 # -- geometry ---------------------------------------------------------------
 
@@ -73,6 +77,10 @@ const DOCK_EDGES := ["none", "top", "bottom", "left", "right"]
 const DRAG_THRESHOLD := 10
 const HOVER_SCALE := 1.02
 const HOVER_SECONDS := 0.12
+## How long a slid-out strip stays open after the pointer leaves before it folds
+## back. The reference implementation used 800 ms, and the value matters: too short
+## and a pointer dipping into the gap between strip and capsule closes it mid-reach.
+const DOCK_BACK_MS := 800
 
 # -- palette ----------------------------------------------------------------
 
@@ -161,6 +169,8 @@ var panel: PanelContainer
 var row: HBoxContainer
 var _built := false
 var _visible_segments: Array = []
+## Metric ids folded into the `+N` chip by the last render.
+var _folded_ids: Array = []
 var _label_nodes: Dictionary = {}
 var _divider_nodes: Array = []
 var _chip_node: Control
@@ -178,6 +188,12 @@ var _config := {}
 var _scale_tween: Tween
 var _mode := "normal"
 var _hover_peek := false
+## Deadline at which a slid-out strip folds back, or 0 when no fold is pending.
+var _dock_back_due := 0
+## Where the docked strip sits while the capsule is slid out. Kept so the hover
+## zone can cover both rects: the pointer must be able to travel from the strip
+## to the capsule without falling into a gap that closes the peek under it.
+var _strip_rect := Rect2i()
 
 
 func _init() -> void:
@@ -201,6 +217,19 @@ func _process(_delta: float) -> void:
 	if _save_due > 0 and Time.get_ticks_msec() >= _save_due:
 		_save_due = 0
 		write_config()
+	# A strip that slid out for a hover folds itself back once the pointer leaves
+	# and stays away for `DOCK_BACK_MS`. Without this the peek would stay open
+	# forever: `_on_mouse_exited` fires on the *capsule*, and the capsule has moved
+	# away from where the pointer is, so no second event ever arrives.
+	if _hover_peek and not _dragging:
+		var inside := _cursor_in_hover_zone()
+		if inside:
+			_dock_back_due = 0
+		elif _dock_back_due == 0:
+			_dock_back_due = Time.get_ticks_msec() + DOCK_BACK_MS
+		elif Time.get_ticks_msec() >= _dock_back_due:
+			_dock_back_due = 0
+			_dock_back()
 
 
 # -- construction -----------------------------------------------------------
@@ -259,8 +288,18 @@ func _render() -> void:
 	_visible_segments = segments
 	var available := available_width()
 	var plan := plan_row(segments, available, _measure)
+	_folded_ids = plan.get("folded", [])
 	_render_plan(segments, plan)
 	_fit_width(plan)
+
+
+## The metric ids the current plan folded into the `+N` chip.
+##
+## Exposed because the chip is a promise ("还有 N 段在卡片里") and the card is
+## where that promise is kept: it lists the folded rows and marks them as folded,
+## so a user who sees `+2` can find out which two without resizing the capsule.
+func folded_ids() -> Array:
+	return _folded_ids.duplicate()
 
 
 ## Assembles the primary segment and the configured metric segments.
@@ -766,18 +805,28 @@ func apply_balance(document: Dictionary) -> void:
 		_render()
 
 
+## Re-renders the row when the primary segment's text would change.
+##
+## The key is the rendered text itself rather than the clock: the clock changes
+## every minute, but the tier line only changes at a window boundary, and in every
+## other mode the primary text does not depend on the time at all. Keying on the
+## text means the row is rebuilt exactly when the capsule would look different.
 func _render_clock() -> void:
 	if not _built:
 		return
-	var now := _now()
-	var key := "%d:%d" % [int(now.get("hour", 0)), int(now.get("minute", 0))]
-	if info_mode == "balance_tier":
-		key += "|tier"
-	if key == _last_clock_key:
+	if info_mode == "balance" or info_mode == "custom":
+		# Neither depends on the clock; a change arrives through `apply_*`.
 		return
-	_last_clock_key = key
-	if info_mode == "time" or info_mode == "balance_tier":
-		_render()
+	var text := ""
+	if info_mode == "balance_tier":
+		text = pricing_tier_text(_now())
+	else:
+		var now := _now()
+		text = format_clock(int(now.get("hour", 0)), int(now.get("minute", 0)))
+	if text == _last_clock_key:
+		return
+	_last_clock_key = text
+	_render()
 
 
 func _now() -> Dictionary:
@@ -1087,8 +1136,10 @@ func _enter_dock(edge: String, work: Rect2i) -> void:
 		return
 	_mode = "docked"
 	_hover_peek = false
+	_dock_back_due = 0
 	dock_edge = edge
 	var strip := strip_rect_for(Rect2i(position, size), edge, work)
+	_strip_rect = strip
 	size = strip.size
 	position = strip.position
 	_apply_strip_visual(true)
@@ -1131,15 +1182,41 @@ func _on_mouse_entered() -> void:
 func _on_mouse_exited() -> void:
 	if _mode != "docked":
 		_scale_to(1.0)
+		return
+	# Docked: clearing `_hover_peek` here would fold the capsule back while the
+	# pointer is still over the slid-out body, which immediately re-opens the peek
+	# and produces a 1 s oscillation. `_process` re-checks the real pointer
+	# position instead, so the fold only happens once the pointer has left.
+	_dock_back_due = 0
+
+
+## Whether the pointer is inside either part of a docked island.
+##
+## Membership is tested against the two real rects rather than their bounding box:
+## a left/right strip is 64 px tall while the slid-out capsule is 56, so a box
+## would leave a dead band the pointer could sit in forever, oscillating between
+## "inside" and "outside".
+func _cursor_in_hover_zone() -> bool:
+	if _mode != "docked":
+		return false
+	var cursor := DisplayServer.mouse_get_position()
+	if Rect2i(position, size).has_point(cursor):
+		return true
+	if _strip_rect.size.x > 0 and _strip_rect.has_point(cursor):
+		return true
+	return false
 
 
 ## Puts the capsule back on screen beside its docked strip.
 func _slide_out() -> void:
 	var work := _current_work_area()
-	var strip := Rect2i(position, size)
+	# Remember the strip where it really is, not where the capsule is now: the
+	# capsule has already moved away from the strip by the time this runs.
+	var strip := _strip_rect if _strip_rect.size.x > 0 else Rect2i(position, size)
 	var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(compose_segments(), _measure)),
 		CAPSULE_HEIGHT + CAPSULE_INSET * 2)
 	var rect := docked_capsule_rect_for(strip, dock_edge, work, capsule_size)
+	_strip_rect = strip
 	size = rect.size
 	position = rect.position
 	_apply_strip_visual(false)
@@ -1147,8 +1224,11 @@ func _slide_out() -> void:
 
 func _dock_back() -> void:
 	_hover_peek = false
+	_dock_back_due = 0
 	var work := _current_work_area()
-	var strip := strip_rect_for(Rect2i(position, size), dock_edge, work)
+	var strip := _strip_rect if _strip_rect.size.x > 0 \
+		else strip_rect_for(Rect2i(position, size), dock_edge, work)
+	_strip_rect = strip
 	size = strip.size
 	position = strip.position
 	_apply_strip_visual(true)
@@ -1176,6 +1256,9 @@ func drag_to(cursor: Vector2i) -> void:
 			dock_edge = "none"
 			_apply_strip_visual(false)
 		position = cursor - _drag_offset
+		# Announced after the geometry is settled so a listener that closes the
+		# card cannot observe a half-moved capsule.
+		drag_started.emit()
 
 
 ## Ends a press. Returns `true` when it settled as a drag (and therefore not a

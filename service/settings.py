@@ -220,6 +220,13 @@ ISLAND_DEFAULTS = {
     'hidden_chat': True,
     'edge_dock': True,
     'dock_edge': 'none',
+    # Hover feedback: the capsule grows slightly under the pointer. Off means it
+    # stays perfectly still, which some users prefer for an ambient surface.
+    'hover_feedback': True,
+    # Whether a click can open the detail card. Off leaves `click_action` to do
+    # the only thing a click does, which is what someone who finds the card
+    # intrusive wants.
+    'card_enabled': True,
     # The metric segments the capsule shows, in display order. The tail folds
     # into `+N` when the capsule runs out of room, so the order is also the
     # user's priority order.
@@ -931,7 +938,8 @@ def _island_metrics(value, partial):
 
 
 def _validate_island(key, value, partial):
-    if key in ('enabled', 'show_info', 'show_status', 'hidden_chat', 'edge_dock'):
+    if key in ('enabled', 'show_info', 'show_status', 'hidden_chat', 'edge_dock',
+               'hover_feedback', 'card_enabled'):
         return _boolean(value)
     if key == 'info_mode':
         return _choice(value, ISLAND_INFO_MODES, 'island.info_mode')

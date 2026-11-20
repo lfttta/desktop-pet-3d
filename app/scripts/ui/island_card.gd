@@ -106,9 +106,11 @@ func _init() -> void:
 	borderless = true
 	always_on_top = true
 	transparent_bg = true
-	# The card has buttons, so it must accept clicks; it still never steals the
-	# keyboard, because nothing in it needs typing.
-	unfocusable = true
+	# The card carries three buttons, so it has to be clickable. Godot documents
+	# `unfocusable` as "can't be focused nor interacted with", which would make
+	# every button dead; nothing in the card accepts typing, so focusing it never
+	# costs the user their keyboard.
+	unfocusable = false
 	size = Vector2i(CARD_WIDTH, 120)
 	visible = false
 

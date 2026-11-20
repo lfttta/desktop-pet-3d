@@ -58,7 +58,9 @@ func _test_window_flags() -> void:
 	check(card.borderless, "the card is borderless")
 	check(card.always_on_top, "the card stays on top")
 	check(card.transparent_bg, "the card has a transparent background")
-	check(card.unfocusable, "the card never takes keyboard focus")
+	# The card's three buttons need real clicks; `unfocusable` would block them.
+	check(not card.unfocusable,
+		"the card stays clickable, so it is not unfocusable")
 	check(card.title == "Pet3D 灵动岛卡片", "the card has its own title")
 	check(card.panel != null, "the card builds its panel")
 	check(not card.visible, "the card starts hidden")

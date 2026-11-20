@@ -284,6 +284,14 @@ func _test_every_control_maps_to_its_key() -> void:
 	check(_save(window).get("island", {}).get("edge_dock") == false,
 		"the edge_dock switch maps to island.edge_dock")
 
+	window.island_hover_feedback.button_pressed = false
+	check(_save(window).get("island", {}).get("hover_feedback") == false,
+		"the hover feedback switch maps to island.hover_feedback")
+
+	window.island_card_enabled.button_pressed = false
+	check(_save(window).get("island", {}).get("card_enabled") == false,
+		"the card switch maps to island.card_enabled")
+
 	window._select_metadata(window.island_click_action, "toggle_pet")
 	check(str(_save(window).get("island", {}).get("click_action")) == "toggle_pet",
 		"the click action selector maps to island.click_action")

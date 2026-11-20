@@ -261,6 +261,8 @@ const ISLAND_DEFAULTS := {
 	"click_action": "expand",
 	"hidden_chat": true,
 	"edge_dock": true,
+	"hover_feedback": true,
+	"card_enabled": true,
 }
 const ISLAND_SCHEMA := 13
 # Mirrors service/settings.py ISLAND_INFO_MODES / ISLAND_CLICK_ACTIONS, plus the
@@ -406,6 +408,8 @@ var island_show_info: CheckButton
 var island_show_status: CheckButton
 var island_hidden_chat: CheckButton
 var island_edge_dock: CheckButton
+var island_hover_feedback: CheckButton
+var island_card_enabled: CheckButton
 var island_info_mode: OptionButton
 var island_custom_text: LineEdit
 var island_click_action: OptionButton
@@ -645,6 +649,14 @@ func _build_island_section(page: VBoxContainer) -> void:
 	island_edge_dock = CheckButton.new()
 	island_edge_dock.text = "拖到屏幕边缘收成细条"
 	_row(page, "边缘停靠", island_edge_dock)
+	island_hover_feedback = CheckButton.new()
+	island_hover_feedback.text = "鼠标悬停时略微放大"
+	island_hover_feedback.toggled.connect(func(_on: bool): _refresh_island_controls())
+	_row(page, "悬停放大", island_hover_feedback)
+	island_card_enabled = CheckButton.new()
+	island_card_enabled.text = "单击时展开详情卡片"
+	island_card_enabled.toggled.connect(func(_on: bool): _refresh_island_controls())
+	_row(page, "详情卡片", island_card_enabled)
 
 func _build_ai_page() -> void:
 	var page := _page("AI", "AiPage")
@@ -1320,6 +1332,8 @@ func _populate_island(group: Dictionary) -> void:
 	island_show_status.button_pressed = bool(resolved.show_status)
 	island_hidden_chat.button_pressed = bool(resolved.hidden_chat)
 	island_edge_dock.button_pressed = bool(resolved.edge_dock)
+	island_hover_feedback.button_pressed = bool(resolved.hover_feedback)
+	island_card_enabled.button_pressed = bool(resolved.card_enabled)
 	_select_metadata(island_info_mode, str(resolved.info_mode))
 	_select_metadata(island_click_action, str(resolved.click_action))
 	island_custom_text.text = str(resolved.custom_text)
@@ -1359,6 +1373,8 @@ func _island_patch() -> Dictionary:
 		"show_status": island_show_status.button_pressed,
 		"hidden_chat": island_hidden_chat.button_pressed,
 		"edge_dock": island_edge_dock.button_pressed,
+		"hover_feedback": island_hover_feedback.button_pressed,
+		"card_enabled": island_card_enabled.button_pressed,
 		"info_mode": _metadata_value(island_info_mode, str(ISLAND_DEFAULTS.info_mode)),
 		"custom_text": island_custom_text.text.substr(0, ISLAND_CUSTOM_TEXT_MAX),
 		"click_action": _metadata_value(island_click_action, str(ISLAND_DEFAULTS.click_action)),
@@ -1387,6 +1403,12 @@ func _refresh_island_controls() -> void:
 	island_click_action.disabled = not island_ready
 	island_hidden_chat.disabled = not island_ready
 	island_edge_dock.disabled = not island_ready
+	island_hover_feedback.disabled = not island_ready
+	island_card_enabled.disabled = not island_ready
+	# The card switch only means something when a click is supposed to expand:
+	# with `toggle_pet` chosen, a click never reaches the card branch.
+	var expands := _metadata_value(island_click_action, "expand") == "expand"
+	island_card_enabled.disabled = island_card_enabled.disabled or not expands
 	for id in ISLAND_METRIC_IDS:
 		(island_metric_checks[id] as CheckBox).disabled = not island_ready
 

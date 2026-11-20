@@ -77,7 +77,11 @@ func _test_window_flags() -> void:
 	check(island.borderless, "island is borderless")
 	check(island.always_on_top, "island stays on top")
 	check(island.transparent_bg, "island has a transparent background")
-	check(island.unfocusable, "island never takes keyboard focus")
+	# `unfocusable` would make the capsule impossible to click at all (Godot
+	# documents it as "can't be focused nor interacted with"), so it must stay
+	# off — the capsule has no input control, so focusing it costs no keyboard.
+	check(not island.unfocusable,
+		"the capsule stays clickable, so it is not unfocusable")
 	check(island.title == "Pet3D 灵动岛", "island has its own window title")
 	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
 		"the window is the capsule plus its inset, got %d" % island.size.y)

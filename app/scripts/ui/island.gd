@@ -149,6 +149,11 @@ var click_action := "expand"
 var edge_dock := true
 var dock_edge := "none"
 var hidden_chat := true
+## Whether the capsule grows slightly under the pointer.
+var hover_feedback := true
+## Whether a click may open the detail card. Off leaves `click_action` as the
+## only thing a click does.
+var card_enabled := true
 
 ## Last applied status document (`island.status` payload). Kept so a settings
 ## change can re-render without asking the service again.
@@ -201,8 +206,13 @@ func _init() -> void:
 	borderless = true
 	always_on_top = true
 	transparent_bg = true
-	# Ambient information must never steal the keyboard.
-	unfocusable = true
+	# `unfocusable = true` is NOT used here, despite the capsule being ambient
+	# information. Godot documents it as "can't be focused nor *interacted with*",
+	# and its Windows implementation sets WS_EX_NOACTIVATE — a capsule that cannot
+	# be interacted with cannot be clicked, dragged or docked at all. The capsule
+	# contains no input control, so focusing it never takes a keyboard away from
+	# anything; `_ready` gives it no initial focus instead.
+	unfocusable = false
 	size = Vector2i(MIN_WIDTH, CAPSULE_HEIGHT + CAPSULE_INSET * 2)
 	visible = false
 
@@ -1224,13 +1234,17 @@ func _on_mouse_entered() -> void:
 		_hover_peek = true
 		_slide_out()
 		return
-	if _mode != "docked":
+	# Hover feedback is optional: an ambient capsule that keeps perfectly still
+	# is what some users want, and a growing window under a resting pointer is
+	# distracting on a large screen.
+	if _mode != "docked" and hover_feedback:
 		_scale_to(HOVER_SCALE)
 
 
 func _on_mouse_exited() -> void:
 	if _mode != "docked":
-		_scale_to(1.0)
+		if hover_feedback:
+			_scale_to(1.0)
 		return
 	# Docked: clearing `_hover_peek` here would fold the capsule back while the
 	# pointer is still over the slid-out body, which immediately re-opens the peek
@@ -1441,6 +1455,12 @@ func apply_settings(group: Dictionary) -> void:
 	click_action = String(group.get("click_action", "expand"))
 	hidden_chat = bool(group.get("hidden_chat", true))
 	edge_dock = bool(group.get("edge_dock", true))
+	hover_feedback = bool(group.get("hover_feedback", true))
+	card_enabled = bool(group.get("card_enabled", true))
+	# Turning hover feedback off has to undo a scale that is already applied,
+	# otherwise the capsule stays enlarged until the pointer passes over it again.
+	if not hover_feedback and _built:
+		_scale_to(1.0)
 	var saved_dock := String(group.get("dock_edge", "none"))
 	if DOCK_EDGES.has(saved_dock):
 		dock_edge = saved_dock

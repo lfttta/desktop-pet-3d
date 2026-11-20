@@ -493,6 +493,12 @@ func _on_island_clicked() -> void:
 	if hidden and bool(island_window.hidden_chat):
 		_open_chat()
 		return
+	# With the card switched off, a click keeps its one useful meaning rather than
+	# doing nothing: show or hide the pet. A capsule that swallows clicks silently
+	# is worse than one that acts on an older rule.
+	if not bool(island_window.card_enabled):
+		_handle_tray(1)
+		return
 	_open_island_card()
 
 

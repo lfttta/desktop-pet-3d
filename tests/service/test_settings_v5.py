@@ -37,6 +37,8 @@ def _v4_document():
     # The v9 tone did not exist in this schema, so the migration must backfill it.
     document = deepcopy(DEFAULTS)
     document['schema_version'] = 4
+    # The v13 island group did not exist in v4 either.
+    del document['island']
     del document['expression']['tone']
     del document['desktop']
     del document['behavior']
@@ -70,7 +72,7 @@ def _write(tmp_path, document):
 
 
 def test_default_document_and_fresh_store_validate(tmp_path):
-    assert SCHEMA_VERSION == 12
+    assert SCHEMA_VERSION == 13
     assert validate_document(deepcopy(DEFAULTS)) == DEFAULTS
     store = SettingsStore(tmp_path)
     assert store.settings == DEFAULTS
@@ -182,6 +184,8 @@ def _v5_document(with_voice=True):
     """A schema 5 document, with or without the late-added voice group."""
     document = deepcopy(DEFAULTS)
     document['schema_version'] = 5
+    # The v13 island group did not exist in v5 either.
+    del document['island']
     del document['expression']['tone']
     del document['behavior']
     del document['performance']

@@ -67,7 +67,7 @@ def test_replace_failure_preserves_last_success_and_cleans_temp(tmp_path, monkey
 
 def test_stage2_character_catalog_is_the_validation_source(tmp_path):
     from service.settings import SettingsStore, ALLOWED_CHARACTER_IDS
-    assert ALLOWED_CHARACTER_IDS == frozenset({'godette'})
+    assert ALLOWED_CHARACTER_IDS == frozenset({'godette', 'nailong'})
     store = SettingsStore(tmp_path)
     assert store.update({'character_id': 'godette'})['character_id'] == 'godette'
 
@@ -155,7 +155,7 @@ def test_defaults_include_every_group_up_to_the_current_schema():
                                   MEMORY_ARCHIVE_DEFAULTS,
                                   MEMORY_COMPACTION_DEFAULTS, PERFORMANCE_DEFAULTS,
                                   SCHEMA_VERSION, VISION_DEFAULTS)
-    assert SCHEMA_VERSION == 12
+    assert SCHEMA_VERSION == 13
     assert DEFAULTS['schema_version'] == SCHEMA_VERSION
     assert DEFAULTS['memory']['compaction'] == {
         'enabled': False, 'model_compress': False, 'daily_limit': 20,
@@ -270,6 +270,8 @@ def test_v8_document_migrates_to_v11_and_adds_tone_and_chat_defaults(tmp_path):
                                   SettingsStore)
     v8 = deepcopy(DEFAULTS)
     v8['schema_version'] = 8
+    # The v13 island group did not exist in v8 either.
+    del v8['island']
     del v8['expression']['tone']
     # A real v8 file predates hotkeys.chat; the migration must backfill it.
     del v8['hotkeys']['chat']

@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -190,6 +190,45 @@ VISION_DEFAULTS = {
 PRIVACY_DEFAULTS = {
     'log_prompts': False,
 }
+# The dynamic island's own controls. Position stays in the app's `island.json`
+# because it is screen geometry, not a preference; everything else a user can
+# switch lives here so one settings document describes the whole app.
+#
+# `info_mode` picks the primary segment:
+#   time         the clock, fixed width so digits never push neighbours
+#   balance      the provider account balance
+#   balance_tier DeepSeek's peak/off-peak pricing window, computed locally
+#   custom       a short piece of text the user typed
+#
+# `click_action` picks what a single click does:
+#   expand       open the card (default; the card offers functions explicitly)
+#   toggle_pet   show or hide the pet, the pre-island behaviour
+#
+# `edge_dock` lets a release near a screen edge snap the capsule into a 16 px
+# strip that slides out on hover. `dock_edge` is the stored edge and is written
+# by the app on release, never by the settings UI.
+ISLAND_INFO_MODES = ('time', 'balance', 'balance_tier', 'custom')
+ISLAND_CLICK_ACTIONS = ('expand', 'toggle_pet')
+ISLAND_DOCK_EDGES = ('none', 'top', 'bottom', 'left', 'right')
+ISLAND_DEFAULTS = {
+    'enabled': True,
+    'show_info': True,
+    'show_status': True,
+    'info_mode': ISLAND_INFO_MODES[0],
+    'custom_text': '',
+    'click_action': ISLAND_CLICK_ACTIONS[0],
+    'hidden_chat': True,
+    'edge_dock': True,
+    'dock_edge': 'none',
+    # The metric segments the capsule shows, in display order. The tail folds
+    # into `+N` when the capsule runs out of room, so the order is also the
+    # user's priority order.
+    'metrics': ['cpu', 'mem', 'network', 'gpu'],
+}
+#: How many metrics a fresh install may show. Kept explicit because the list is
+#: validated by membership, and an empty list is legitimate (primary only).
+ISLAND_MAX_METRICS = 5
+ISLAND_CUSTOM_TEXT_MAX = 40
 GROWTH_DEFAULTS = {
     'enabled': False,
     'min_sessions': 3,
@@ -237,6 +276,7 @@ GROUP_DEFAULTS = {
     'greeting': GREETING_DEFAULTS,
     'hotkeys': HOTKEYS_DEFAULTS,
     'vision': VISION_DEFAULTS,
+    'island': ISLAND_DEFAULTS,
 }
 DEFAULTS = {
     'schema_version': SCHEMA_VERSION, 'character_id': 'godette',
@@ -491,6 +531,8 @@ def _group(name, value, partial):
             result[key] = _hotkey(item)
         elif name == 'vision':
             result[key] = _validate_vision(key, item)
+        elif name == 'island':
+            result[key] = _validate_island(key, item, partial)
         else:
             result[key] = _boolean(item)
     if name == 'ai' and not partial:
@@ -857,6 +899,56 @@ def _choice(value, choices, label):
     return value
 
 
+#: Metric ids the island may be configured with. Mirrors
+#: ``service/island/segments.py``; kept as a literal here so this module does not
+#: import the sampling stack (settings is loaded before anything else).
+ISLAND_METRIC_IDS = ('network', 'cpu', 'mem', 'gpu', 'fps')
+
+
+def _island_metrics(value, partial):
+    """A metric-id list: known ids only, de-duplicated, order preserved.
+
+    An unknown id is rejected rather than dropped: silently discarding it
+    would leave the user with a setting that never takes effect and no way to
+    tell why. An empty list is legal — it means "primary segment only".
+    """
+    if value is None and partial:
+        return None
+    if type(value) is not list:
+        raise ValidationError('island.metrics must be a list of segment ids')
+    if len(value) > ISLAND_MAX_METRICS:
+        raise ValidationError('island.metrics may list at most %d segments'
+                              % ISLAND_MAX_METRICS)
+    result = []
+    for item in value:
+        if type(item) is not str or item not in ISLAND_METRIC_IDS:
+            raise ValidationError(
+                'island.metrics may only contain ' + ', '.join(ISLAND_METRIC_IDS))
+        if item in result:
+            continue
+        result.append(item)
+    return result
+
+
+def _validate_island(key, value, partial):
+    if key in ('enabled', 'show_info', 'show_status', 'hidden_chat', 'edge_dock'):
+        return _boolean(value)
+    if key == 'info_mode':
+        return _choice(value, ISLAND_INFO_MODES, 'island.info_mode')
+    if key == 'click_action':
+        return _choice(value, ISLAND_CLICK_ACTIONS, 'island.click_action')
+    if key == 'dock_edge':
+        return _choice(value, ISLAND_DOCK_EDGES, 'island.dock_edge')
+    if key == 'custom_text':
+        if type(value) is not str or len(value) > ISLAND_CUSTOM_TEXT_MAX:
+            raise ValidationError('island.custom_text must be a string of at most '
+                                  '%d characters' % ISLAND_CUSTOM_TEXT_MAX)
+        return value
+    if key == 'metrics':
+        return _island_metrics(value, partial)
+    raise ValidationError('unsupported island setting')
+
+
 def _scalar(key, value):
     if key == 'character_id':
         if type(value) is not str or value not in ALLOWED_CHARACTER_IDS:
@@ -935,40 +1027,57 @@ def _add_default_groups(document):
 
 # v3 had every group except growth, desktop, voice, behavior, performance,
 # bubble, greeting, hotkeys and vision.
-V3_TOP_LEVEL_KEYS = DEFAULTS.keys() - {
-    'growth', 'desktop', 'voice', 'behavior', 'performance',
-    'bubble', 'greeting', 'hotkeys', 'vision',
-}
+V3_TOP_LEVEL_KEYS = V3_KEYS_BASE = frozenset({
+    'schema_version', 'character_id', 'persona_id', 'scale', 'screen_id',
+    'user_name', 'placement', 'ai', 'memory', 'expression', 'autonomy',
+    'privacy',
+})
 # v4 added growth but neither the desktop/behavior/performance groups nor
 # autonomy.cloud_enabled. The voice group was added to v5 later, so a v4
 # document may or may not carry it.
-V4_TOP_LEVEL_KEYS = DEFAULTS.keys() - {
-    'desktop', 'behavior', 'performance', 'bubble', 'greeting', 'hotkeys',
-    'vision',
-}
-V4_TOP_LEVEL_KEYS_WITHOUT_VOICE = V4_TOP_LEVEL_KEYS - {'voice'}
+V4_TOP_LEVEL_KEYS = V3_KEYS_BASE | {'growth'}
+V4_TOP_LEVEL_KEYS_WITHOUT_VOICE = V4_TOP_LEVEL_KEYS
+#: A v4 file written after the voice group existed may carry it.
+V4_TOP_LEVEL_KEYS_WITH_VOICE = V4_TOP_LEVEL_KEYS | {'voice'}
 V4_AUTONOMY_KEYS = frozenset({
     'enabled', 'quiet_start', 'quiet_end', 'min_seconds_between',
     'max_per_hour', 'manual_quiet_until',
 })
 # v5 added the desktop group and autonomy.cloud_enabled. The voice group was
 # added to v5 after the fact, so a v5 document may or may not carry it.
-V5_TOP_LEVEL_KEYS = DEFAULTS.keys() - {
-    'behavior', 'performance', 'bubble', 'greeting', 'hotkeys', 'vision',
-}
-V5_TOP_LEVEL_KEYS_WITHOUT_VOICE = V5_TOP_LEVEL_KEYS - {'voice'}
+V5_TOP_LEVEL_KEYS = V4_TOP_LEVEL_KEYS | {'desktop'}
+V5_TOP_LEVEL_KEYS_WITHOUT_VOICE = V5_TOP_LEVEL_KEYS
+#: A v5 file written after the voice group existed may carry it.
+V5_TOP_LEVEL_KEYS_WITH_VOICE = V5_TOP_LEVEL_KEYS | {'voice'}
 # v6 added the behavior and performance groups; v7 adds bubble and greeting;
 # v8 adds the hotkeys group; v9 adds expression.tone without changing the
 # top-level shape; v10 adds hotkeys.chat inside the existing group; v11 adds
 # the vision group and behavior.walk_enabled inside the existing group.
 # v12 changes the *shape* of the existing `ai` group (endpoint list + thinking
 # + web search) without adding a top-level key, so v11's shape is the full set.
-V6_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'bubble', 'greeting', 'hotkeys', 'vision'}
-V7_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'hotkeys', 'vision'}
-V8_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
-V9_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
-V10_TOP_LEVEL_KEYS = DEFAULTS.keys() - {'vision'}
-V11_TOP_LEVEL_KEYS = DEFAULTS.keys()
+# v13 adds the `island` group as a top-level key.
+#
+# These sets are derived from DEFAULTS by subtraction, so adding a group to
+# DEFAULTS would silently rewrite what every older version's file "looks like"
+# and stop the migration table from recognising real v11/v12 files (they would
+# be treated as invalid and the store would back up and reset them). The
+# contemporary key set is therefore pinned to a literal snapshot.
+_V11_KEYS = frozenset({
+    'schema_version', 'character_id', 'persona_id', 'scale', 'screen_id',
+    'user_name', 'placement', 'ai', 'memory', 'expression', 'autonomy',
+    'privacy', 'growth', 'desktop', 'voice', 'behavior', 'performance',
+    'bubble', 'greeting', 'hotkeys', 'vision',
+})
+V6_TOP_LEVEL_KEYS = _V11_KEYS - {'bubble', 'greeting', 'hotkeys', 'vision'}
+V7_TOP_LEVEL_KEYS = _V11_KEYS - {'hotkeys', 'vision'}
+V8_TOP_LEVEL_KEYS = _V11_KEYS - {'vision'}
+V9_TOP_LEVEL_KEYS = _V11_KEYS - {'vision'}
+V10_TOP_LEVEL_KEYS = _V11_KEYS - {'vision'}
+V11_TOP_LEVEL_KEYS = _V11_KEYS
+#: v12 is the current-schema-minus-island shape; a v12 file is accepted by
+#: `_add_missing_groups` exactly like a v11 one because the island group simply
+#: does not exist yet.
+V12_TOP_LEVEL_KEYS = _V11_KEYS
 
 
 def _chat_default_for(hotkeys):
@@ -1012,7 +1121,7 @@ def _add_missing_groups(document):
     migrated = deepcopy(document)
     migrated['schema_version'] = SCHEMA_VERSION
     for name in ('voice', 'behavior', 'performance', 'bubble', 'greeting',
-                 'hotkeys', 'vision'):
+                 'hotkeys', 'vision', 'island'):
         migrated.setdefault(name, deepcopy(GROUP_DEFAULTS[name]))
     expression = migrated.get('expression')
     if type(expression) is dict:
@@ -1112,11 +1221,11 @@ def _upgrade_v10(document):
 
 
 def _upgrade_v11(document):
-    """Upgrade a v11 document to v12.
+    """Upgrade a v11 document to the current schema.
 
-    The only v12 change is the `ai` reshape, which `_add_missing_groups` applies
-    for every older version; keep the entry point so the migration table stays
-    explicit about which version added what.
+    The v12 `ai` reshape comes with `_add_missing_groups`; the v13 `island`
+    group likewise arrives there as a plain missing group, so no v13-specific
+    work exists beyond the group being present in the defaults.
     """
     return _add_missing_groups(document)
 
@@ -1137,13 +1246,12 @@ def migrate_document(document):
             and document.keys() == V3_TOP_LEVEL_KEYS):
         return _upgrade_v3(document), True
     if (document.get('schema_version') == 4
-            and document.keys() in (V4_TOP_LEVEL_KEYS, V4_TOP_LEVEL_KEYS_WITHOUT_VOICE)
+            and document.keys() in (V4_TOP_LEVEL_KEYS, V4_TOP_LEVEL_KEYS_WITH_VOICE)
             and type(document.get('autonomy')) is dict
             and document['autonomy'].keys() == V4_AUTONOMY_KEYS):
         return _upgrade_v4(document), True
     if (document.get('schema_version') == 5
-            and document.keys() in (V5_TOP_LEVEL_KEYS,
-                                    V5_TOP_LEVEL_KEYS_WITHOUT_VOICE)):
+            and document.keys() in (V5_TOP_LEVEL_KEYS, V5_TOP_LEVEL_KEYS_WITH_VOICE)):
         return _upgrade_v5(document), True
     if (document.get('schema_version') == 6
             and document.keys() == V6_TOP_LEVEL_KEYS):
@@ -1162,6 +1270,9 @@ def migrate_document(document):
         return _upgrade_v10(document), True
     if (document.get('schema_version') == 11
             and document.keys() == V11_TOP_LEVEL_KEYS):
+        return _upgrade_v11(document), True
+    if (document.get('schema_version') == 12
+            and document.keys() == V12_TOP_LEVEL_KEYS):
         return _upgrade_v11(document), True
     return document, False
 

@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -190,6 +190,26 @@ VISION_DEFAULTS = {
 PRIVACY_DEFAULTS = {
     'log_prompts': False,
 }
+# Balance and service status. Kept in its own group rather than inside `island`
+# because the refresh policy and the tier wording are about the account, not about
+# the capsule: the same numbers drive the balance bubble, the card and the capsule.
+#
+# `refresh_minutes` 0 means "only when asked", which is the default: polling a
+# paid endpoint in the background without being told to is not something a fresh
+# install should do.
+#
+# `tier_hint_color` tints the peak/off-peak hint in a bubble: red on peak, green
+# off-peak, which is what makes the discount window readable at a glance.
+BALANCE_TIER_MODES = ('default', 'liangwen', 'custom')
+BALANCE_DEFAULTS = {
+    'refresh_minutes': 0,
+    'tier_labels_mode': 'default',
+    'tier_label_peak': '',
+    'tier_label_idle': '',
+    'tier_color_enabled': True,
+}
+BALANCE_REFRESH_RANGE = (0, 1440)
+BALANCE_TIER_TEXT_MAX = 12
 # The dynamic island's own controls. Position stays in the app's `island.json`
 # because it is screen geometry, not a preference; everything else a user can
 # switch lives here so one settings document describes the whole app.
@@ -210,6 +230,12 @@ PRIVACY_DEFAULTS = {
 ISLAND_INFO_MODES = ('time', 'balance', 'balance_tier', 'custom')
 ISLAND_CLICK_ACTIONS = ('expand', 'toggle_pet')
 ISLAND_DOCK_EDGES = ('none', 'top', 'bottom', 'left', 'right')
+# Appearance. Three styles, five accents, and an opacity that only scales the
+# background: the outline and the alert colours stay opaque, because an edge that
+# fades with the fill stops reading as an edge.
+ISLAND_STYLES = ('dark', 'light', 'glass')
+ISLAND_ACCENTS = ('blue', 'green', 'purple', 'pink', 'orange')
+ISLAND_OPACITY_RANGE = (0.4, 1.0)
 ISLAND_DEFAULTS = {
     'enabled': True,
     'show_info': True,
@@ -231,6 +257,13 @@ ISLAND_DEFAULTS = {
     # into `+N` when the capsule runs out of room, so the order is also the
     # user's priority order.
     'metrics': ['cpu', 'mem', 'network', 'gpu'],
+    # Appearance. `opacity` scales the background only; the keyline, the divider
+    # and the alert colours stay opaque so the capsule keeps a readable edge.
+    'style': ISLAND_STYLES[0],
+    'accent': ISLAND_ACCENTS[0],
+    'opacity': 1.0,
+    # Event effects: a brief bounce when a reply arrives or the price tier flips.
+    'event_effects': True,
 }
 #: How many metrics a fresh install may show. Kept explicit because the list is
 #: validated by membership, and an empty list is legitimate (primary only).
@@ -284,6 +317,7 @@ GROUP_DEFAULTS = {
     'hotkeys': HOTKEYS_DEFAULTS,
     'vision': VISION_DEFAULTS,
     'island': ISLAND_DEFAULTS,
+    'balance': BALANCE_DEFAULTS,
 }
 DEFAULTS = {
     'schema_version': SCHEMA_VERSION, 'character_id': 'godette',
@@ -540,6 +574,8 @@ def _group(name, value, partial):
             result[key] = _validate_vision(key, item)
         elif name == 'island':
             result[key] = _validate_island(key, item, partial)
+        elif name == 'balance':
+            result[key] = _validate_balance(key, item, partial)
         else:
             result[key] = _boolean(item)
     if name == 'ai' and not partial:
@@ -937,10 +973,31 @@ def _island_metrics(value, partial):
     return result
 
 
+def _validate_balance(key, value, partial):
+    if key == 'refresh_minutes':
+        return _integer(value, *BALANCE_REFRESH_RANGE)
+    if key == 'tier_labels_mode':
+        return _choice(value, BALANCE_TIER_MODES, 'balance.tier_labels_mode')
+    if key in ('tier_label_peak', 'tier_label_idle'):
+        if type(value) is not str or len(value) > BALANCE_TIER_TEXT_MAX:
+            raise ValidationError('balance.%s must be a string of at most %d characters'
+                                  % (key, BALANCE_TIER_TEXT_MAX))
+        return value
+    if key == 'tier_color_enabled':
+        return _boolean(value)
+    raise ValidationError('unsupported balance setting')
+
+
 def _validate_island(key, value, partial):
     if key in ('enabled', 'show_info', 'show_status', 'hidden_chat', 'edge_dock',
-               'hover_feedback', 'card_enabled'):
+               'hover_feedback', 'card_enabled', 'event_effects'):
         return _boolean(value)
+    if key == 'style':
+        return _choice(value, ISLAND_STYLES, 'island.style')
+    if key == 'accent':
+        return _choice(value, ISLAND_ACCENTS, 'island.accent')
+    if key == 'opacity':
+        return _number(value, *ISLAND_OPACITY_RANGE)
     if key == 'info_mode':
         return _choice(value, ISLAND_INFO_MODES, 'island.info_mode')
     if key == 'click_action':
@@ -1085,6 +1142,8 @@ V11_TOP_LEVEL_KEYS = _V11_KEYS
 #: v12 is the current-schema-minus-island shape; a v12 file is accepted by
 #: `_add_missing_groups` exactly like a v11 one because the island group simply
 #: does not exist yet.
+#: A v13 file carries the island group but not the v14 balance group.
+V13_TOP_LEVEL_KEYS = _V11_KEYS | {'island'}
 V12_TOP_LEVEL_KEYS = _V11_KEYS
 
 
@@ -1129,7 +1188,7 @@ def _add_missing_groups(document):
     migrated = deepcopy(document)
     migrated['schema_version'] = SCHEMA_VERSION
     for name in ('voice', 'behavior', 'performance', 'bubble', 'greeting',
-                 'hotkeys', 'vision', 'island'):
+                 'hotkeys', 'vision', 'island', 'balance'):
         migrated.setdefault(name, deepcopy(GROUP_DEFAULTS[name]))
     expression = migrated.get('expression')
     if type(expression) is dict:
@@ -1281,6 +1340,10 @@ def migrate_document(document):
         return _upgrade_v11(document), True
     if (document.get('schema_version') == 12
             and document.keys() == V12_TOP_LEVEL_KEYS):
+        return _upgrade_v11(document), True
+    if (document.get('schema_version') == 13
+            and document.keys() == V13_TOP_LEVEL_KEYS):
+        # v14 only adds the balance group; `_add_missing_groups` fills it.
         return _upgrade_v11(document), True
     return document, False
 

@@ -1,11 +1,12 @@
 extends Window
+
+const IslandTheme = preload("res://scripts/ui/island_theme.gd")
+const StatusDot = preload("res://scripts/ui/island_status_dot.gd")
 ## Top-of-desktop capsule that shows the clock and machine load.
 ##
-## It is a native subwindow like `reply_bar.gd`, with one deliberate difference:
-## `unfocusable` is on. The island is ambient information, so it must never take
-## the keyboard away from whatever the user is typing into. Windows then leaves
-## the pet's `no_focus` style alone while the capsule still receives mouse
-## presses, which is all a drag or a click needs.
+## It is a native subwindow like `reply_bar.gd`, and it stays clickable: an
+## ambient panel that cannot be interacted with cannot be dragged, docked or
+## clicked either. Nothing in it accepts typing, so being focusable costs nothing.
 ##
 ## Only machine counters reach this window: CPU, memory, network throughput and
 ## GPU engine utilisation, plus the provider's own balance endpoint when the user
@@ -83,6 +84,12 @@ const HOVER_SECONDS := 0.12
 const DOCK_BACK_MS := 800
 
 # -- palette ----------------------------------------------------------------
+#
+# Every colour below is a *fallback* for the dark style. The live palette comes
+# from `IslandTheme.palette(style, opacity)` and is re-read whenever the style
+# changes, so `theme_palette()` is the single source the render path uses.
+# The constants stay because tests and the dock strip need a colour before a
+# settings document has arrived.
 
 const BACKGROUND := Color(0.11, 0.12, 0.15, 0.92)
 const BORDER := Color(1, 1, 1, 0.20)
@@ -97,6 +104,55 @@ const ALERT_DOT := Color(0.95, 0.47, 0.48, 1.0)
 const CHIP_BORDER := Color(1, 1, 1, 0.30)
 const STATUS_OK := Color(0.30, 0.86, 0.52, 1.0)
 const STATUS_BUSY := Color(0.94, 0.71, 0.30, 1.0)
+
+
+## The live palette for the current style and opacity.
+func theme_palette() -> Dictionary:
+	return IslandTheme.palette(style, opacity)
+
+
+## The colour for one alert level in the current style. An empty level means no
+## alert, which renders in the metric tone.
+func alert_color(level: String) -> Color:
+	var resolved := IslandTheme.alert_color(style, level)
+	if resolved.a == 0.0:
+		return theme_palette()["text"]
+	return resolved
+
+
+## The current accent swatch: the dock strip's edge line and the working dot.
+func accent_color() -> Color:
+	return IslandTheme.accent(accent)
+
+
+## Repaints the capsule's slab for the current style and opacity.
+##
+## Kept separate from `_ensure_nodes` so changing the style in the settings page
+## does not rebuild the nodes: only the style box changes.
+##
+## `StyleBoxFlat` has no vertical gradient in Godot 4, so the glass style is built
+## from what it does support: a translucent pale fill, a full-strength white
+## keyline, and a `_glass_sheen` strip pinned to the top edge. That reproduces the
+## two things the eye actually reads as glass — a bright top surface and a
+## refraction edge — without a gradient API that does not exist.
+func restyle() -> void:
+	if not _built or _panel_style == null:
+		return
+	var palette := theme_palette()
+	_panel_style.border_color = palette["keyline"]
+	_panel_style.bg_color = palette["background"]
+	_panel_style.set_border_width_all(2 if style == "glass" else 1)
+	if _glass_sheen != null:
+		_glass_sheen.visible = style == "glass"
+		_glass_sheen.color = Color(1, 1, 1, 0.55 * IslandTheme.clamp_opacity(opacity))
+	# The children were built with the previous palette's text tones, so the row
+	# is rebuilt by the caller; only the slab is repainted here.
+	_last_clock_key = ""
+
+
+## Whether this style's text tones need a light-on-dark palette.
+func uses_light_text() -> bool:
+	return style != "light"
 
 const PRIMARY_FONT_SIZE := 15
 const METRIC_FONT_SIZE := 13
@@ -154,6 +210,16 @@ var hover_feedback := true
 ## Whether a click may open the detail card. Off leaves `click_action` as the
 ## only thing a click does.
 var card_enabled := true
+## Appearance. `style` picks the palette, `accent` tints the dock strip and the
+## working dot, and `opacity` scales the background only.
+var style := "dark"
+var accent := "blue"
+var opacity := 1.0
+## A short bounce when a reply arrives or the price tier flips.
+var event_effects := true
+## Whether the pet is on screen. The status dot's hollow ring is the only signal
+## that says "the pet is gone", so the capsule has to know.
+var pet_visible := true
 
 ## Last applied status document (`island.status` payload). Kept so a settings
 ## change can re-render without asking the service again.
@@ -172,6 +238,11 @@ var measure_text: Callable = Callable()
 
 var panel: PanelContainer
 var row: HBoxContainer
+## The capsule's style box, kept so a style or opacity change can repaint it
+## without rebuilding the node tree.
+var _panel_style: StyleBoxFlat
+## The bright band pinned to the top edge in the glass style.
+var _glass_sheen: ColorRect
 var _built := false
 var _visible_segments: Array = []
 ## Metric ids folded into the `+N` chip by the last render.
@@ -249,17 +320,19 @@ func _ensure_nodes() -> void:
 	if _built:
 		return
 	_built = true
-	var style := StyleBoxFlat.new()
-	style.bg_color = BACKGROUND
-	style.set_corner_radius_all(CORNER_RADIUS)
-	style.border_color = BORDER
-	style.set_border_width_all(1)
-	style.content_margin_left = CONTENT_PAD_H
-	style.content_margin_right = CONTENT_PAD_H
-	style.content_margin_top = 0
-	style.content_margin_bottom = 0
+	var style_box := StyleBoxFlat.new()
+	var palette := theme_palette()
+	style_box.bg_color = palette["background"]
+	style_box.set_corner_radius_all(CORNER_RADIUS)
+	style_box.border_color = palette["keyline"]
+	style_box.set_border_width_all(1)
+	style_box.content_margin_left = CONTENT_PAD_H
+	style_box.content_margin_right = CONTENT_PAD_H
+	style_box.content_margin_top = 0
+	style_box.content_margin_bottom = 0
 	panel = PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", style)
+	panel.add_theme_stylebox_override("panel", style_box)
+	_panel_style = style_box
 	panel.set_anchors_preset(Control.PRESET_FULL_RECT)
 	# The panel is inset vertically so a hover scale has room to grow.
 	panel.offset_top = CAPSULE_INSET
@@ -272,6 +345,13 @@ func _ensure_nodes() -> void:
 	panel.mouse_entered.connect(_on_mouse_entered)
 	panel.mouse_exited.connect(_on_mouse_exited)
 	add_child(panel)
+	# The glass style's bright top surface. It sits under the row and is hidden in
+	# the other two styles; `restyle` flips its visibility and colour.
+	_glass_sheen = ColorRect.new()
+	_glass_sheen.color = Color(1, 1, 1, 0.55)
+	_glass_sheen.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_glass_sheen.visible = false
+	panel.add_child(_glass_sheen)
 	row = HBoxContainer.new()
 	row.add_theme_constant_override("separation", SEGMENT_SLOT)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
@@ -435,7 +515,7 @@ func metric_segment(id: String, entry: Dictionary) -> Dictionary:
 
 
 func status_segment() -> Dictionary:
-	var busy := _busy()
+	var state := dot_state()
 	return {
 		"id": "status",
 		"kind": "status",
@@ -446,22 +526,42 @@ func status_segment() -> Dictionary:
 		"state": "ok",
 		"severity": "",
 		"elide_px": 0,
-		"busy": busy,
+		"dot_state": state,
 	}
 
 
-## Whether the last sample was readable. The status dot is green when it was and
-## amber when it was not, which is the only thing that distinguishes the four
-## non-ok states on the capsule itself.
-func _busy() -> bool:
+## The dot's five-state answer for the current reading.
+##
+## Priority is error > working > hidden > done > idle, so an alarm is never hidden
+## by a transient state and a "just finished" green never covers the hollow ring
+## that is the only signal saying the pet is gone.
+func dot_state() -> String:
 	var entries: Variant = status.get("segments")
-	if not entries is Dictionary:
-		return false
-	var cpu: Variant = (entries as Dictionary).get("cpu")
-	if not cpu is Dictionary:
-		return false
-	var state := String((cpu as Dictionary).get("state", ""))
-	return state != "ok" and not state.is_empty()
+	var cpu: Variant = null
+	if entries is Dictionary:
+		cpu = (entries as Dictionary).get("cpu")
+	var cpu_state := "unknown"
+	var cpu_value: Variant = null
+	if cpu is Dictionary:
+		cpu_state = String((cpu as Dictionary).get("state", "unknown"))
+		cpu_value = (cpu as Dictionary).get("value")
+	return StatusDot.resolve(cpu_state, cpu_value, pet_visible, since_sample_ms())
+
+
+## Milliseconds since the last readable sample arrived, or -1 when none has.
+##
+## Reads the status document's own `sampled_at`, not the moment this window
+## received it: the service stamps the reading, so a slow transport cannot make an
+## old sample look fresh.
+func since_sample_ms() -> int:
+	var sampled_at := float(status.get("sampled_at", 0.0))
+	if sampled_at <= 0.0:
+		return -1
+	var now_ms := Time.get_unix_time_from_system() * 1000.0
+	var elapsed := now_ms - sampled_at * 1000.0
+	if elapsed < 0.0:
+		return -1
+	return int(elapsed)
 
 
 ## The primary segment as it currently reads. Exposed so the card shows the exact
@@ -505,7 +605,7 @@ func _render_plan(segments: Array, plan: Dictionary) -> void:
 
 func _add_divider() -> void:
 	var divider := ColorRect.new()
-	divider.color = DIVIDER_COLOR
+	divider.color = theme_palette()["divider"]
 	divider.custom_minimum_size = Vector2i(DIVIDER_WIDTH, DIVIDER_HEIGHT)
 	divider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -516,16 +616,17 @@ func _add_divider() -> void:
 func _add_segment(segment: Dictionary, plan: Dictionary) -> void:
 	var kind := String(segment.get("kind", "metric"))
 	if kind == "status":
-		_add_status_dot(bool(segment.get("busy", false)))
+		_add_status_dot(String(segment.get("dot_state", StatusDot.STATE_IDLE)))
 		return
 	var holder := HBoxContainer.new()
 	holder.add_theme_constant_override("separation", 1)
 	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	holder.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	row.add_child(holder)
+	var palette := theme_palette()
 	var label_text := String(segment.get("label", ""))
 	if not label_text.is_empty():
-		var label := _make_label(label_text, LABEL_FONT_SIZE, MUTED_COLOR)
+		var label := _make_label(label_text, LABEL_FONT_SIZE, palette["secondary"])
 		holder.add_child(label)
 		var gap := Control.new()
 		gap.custom_minimum_size = Vector2i(4, 0)
@@ -537,12 +638,12 @@ func _add_segment(segment: Dictionary, plan: Dictionary) -> void:
 	if elide_px > 0 and bool(plan.get("elide_primary", false)):
 		text = elide_to_width(text, elide_px, _measure)
 	var font_size := PRIMARY_FONT_SIZE if kind == "primary" else METRIC_FONT_SIZE
-	var color := CLOCK_COLOR if kind == "primary" else METRIC_COLOR
+	var color: Color = palette["text"]
 	var severity := String(segment.get("severity", ""))
-	if severity == "warn":
-		color = WARN_COLOR
-	elif severity == "crit":
-		color = CRIT_COLOR
+	if severity == "warn" or severity == "crit":
+		# Alert colours come from the style, not from one hard-coded pair: the
+		# light style needs a darker amber to stay readable on white.
+		color = alert_color(severity)
 	var value := _make_label(text, font_size, color)
 	value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	# The box is sized by the declared sample: a reading shorter than it stays
@@ -553,19 +654,49 @@ func _add_segment(segment: Dictionary, plan: Dictionary) -> void:
 	_label_nodes[String(segment.get("id", ""))] = value
 	var unit := String(segment.get("unit", ""))
 	if not unit.is_empty():
-		var unit_label := _make_label(unit, UNIT_FONT_SIZE, UNIT_COLOR)
+		var unit_label := _make_label(unit, UNIT_FONT_SIZE, palette["secondary"])
 		holder.add_child(unit_label)
 
 
-func _add_status_dot(busy: bool) -> void:
-	var dot := ColorRect.new()
-	# The dot is the status segment: 8 px, no text, no width of its own beyond
-	# the declared slot. Its colour is the whole reading.
-	dot.color = STATUS_BUSY if busy else STATUS_OK
+## Draws the status dot: one shape and one colour, never text.
+##
+## Shape is a second channel because an 8 px dot's colour is the first thing a
+## colour-blind eye loses: hollow means "nothing here" (hidden pet, waiting),
+## solid means "a reading", and the error state adds a glyph so it cannot be
+## mistaken for a busy accent dot.
+func _add_status_dot(state: String) -> void:
+	var dot := Panel.new()
 	dot.custom_minimum_size = Vector2i(STATUS_DOT, STATUS_DOT)
-	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var shape := StatusDot.shape_for(state)
+	var palette := theme_palette()
+	var color := StatusDot.color_for(state, palette["secondary"], accent_color(),
+		IslandTheme.DOT_DONE, IslandTheme.DOT_ERROR)
+	var box := StyleBoxFlat.new()
+	box.set_corner_radius_all(int(STATUS_DOT / 2.0))
+	if shape == StatusDot.DOT_HOLLOW:
+		# An hollow ring keeps its full 8 px footprint; the border is what shows.
+		box.bg_color = Color(0, 0, 0, 0)
+		box.border_color = color
+		box.set_border_width_all(1)
+	else:
+		box.bg_color = color
+		box.border_color = color
+		box.set_border_width_all(0)
+	dot.add_theme_stylebox_override("panel", box)
+	dot.set_meta("dot_state", state)
 	row.add_child(dot)
+	# The error state's glyph: a white bar, which is what makes a red dot read as
+	# "alarm" rather than as "the accent happens to be red".
+	if shape == StatusDot.DOT_GLYPH:
+		var glyph := ColorRect.new()
+		glyph.color = IslandTheme.DOT_GLYPH
+		glyph.custom_minimum_size = Vector2i(1, 3)
+		glyph.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		glyph.set_anchors_preset(Control.PRESET_CENTER)
+		glyph.position = Vector2(0, -1)
+		dot.add_child(glyph)
 
 
 func _add_chip(count: int, alert: String) -> void:
@@ -1457,6 +1588,14 @@ func apply_settings(group: Dictionary) -> void:
 	edge_dock = bool(group.get("edge_dock", true))
 	hover_feedback = bool(group.get("hover_feedback", true))
 	card_enabled = bool(group.get("card_enabled", true))
+	event_effects = bool(group.get("event_effects", true))
+	var next_style := String(group.get("style", "dark"))
+	if IslandTheme.is_style(next_style):
+		style = next_style
+	var next_accent := String(group.get("accent", "blue"))
+	if IslandTheme.ACCENTS.has(next_accent):
+		accent = next_accent
+	opacity = IslandTheme.clamp_opacity(float(group.get("opacity", 1.0)))
 	# Turning hover feedback off has to undo a scale that is already applied,
 	# otherwise the capsule stays enlarged until the pointer passes over it again.
 	if not hover_feedback and _built:
@@ -1476,6 +1615,9 @@ func apply_settings(group: Dictionary) -> void:
 		# like the setting did nothing.
 		if not edge_dock and _mode == "docked":
 			_release_dock()
+		# Appearance changes repaint the slab and rebuild the row, because every
+		# text node carries the palette tone it was created with.
+		restyle()
 		_render()
 
 

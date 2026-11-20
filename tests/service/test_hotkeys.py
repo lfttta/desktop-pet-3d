@@ -22,7 +22,7 @@ def _write(tmp_path, document):
 
 
 def test_v10_defaults_keep_hotkeys_group():
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     assert DEFAULTS['hotkeys'] == {
         'recover': 'Ctrl+Alt+F10', 'exit': 'Ctrl+Alt+Q', 'chat': 'Ctrl+Alt+C',
     }
@@ -35,6 +35,8 @@ def test_v7_document_gains_hotkeys_and_keeps_values(tmp_path):
     v7['schema_version'] = 7
     # The v13 island group did not exist in v7 either.
     del v7['island']
+    # The v14 balance group did not exist in v7 either.
+    del v7['balance']
     del v7['hotkeys']
     # The v9 tone did not exist in v7; the migration must backfill it.
     del v7['expression']['tone']
@@ -64,6 +66,8 @@ def test_v9_document_gains_chat_and_keeps_bindings(tmp_path):
     v9['schema_version'] = 9
     # The v13 island group did not exist in v9 either.
     del v9['island']
+    # The v14 balance group did not exist in v9 either.
+    del v9['balance']
     del v9['hotkeys']['chat']
     # The v11 vision group did not exist in v9 either.
     del v9['vision']
@@ -96,6 +100,8 @@ def test_old_document_whose_binding_owns_the_chat_default_is_kept(tmp_path, vers
     del document['vision']
     # The v13 island group did not exist in v8/v9 either.
     del document['island']
+    # The v14 balance group did not exist in v8/v9 either.
+    del document['balance']
     document['hotkeys'] = {
         'recover': 'Ctrl+Alt+F10', 'exit': 'Ctrl+Alt+Q',
     }

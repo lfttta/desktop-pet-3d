@@ -247,6 +247,67 @@ def balance_text(info, error=''):
     return ('余额 ¥' + str(info.get('total', '')) if info else '余额 --')
 
 
+#: Label modes the settings page offers. `default` is plain Chinese, `liangwen`
+#: is the joke pair the reference project ships with, `custom` takes the user's
+#: own two words. An unknown mode falls back to `default` rather than erroring:
+#: a hand-edited config must not break the price window.
+TIER_LABEL_MODES = ('default', 'liangwen', 'custom')
+TIER_LIANGWEN = {TIER_PEAK: '梁文峰', TIER_IDLE: '梁文谷'}
+
+
+def resolve_tier_labels(mode='default', custom_peak='', custom_idle=''):
+    """``(peak label, idle label)`` for one label mode.
+
+    A blank custom word falls back to the default word: an empty label would
+    render as a bare arrow with nothing before it.
+    """
+    chosen = str(mode or 'default').strip().lower()
+    if chosen == 'liangwen':
+        return (TIER_LIANGWEN[TIER_PEAK], TIER_LIANGWEN[TIER_IDLE])
+    if chosen == 'custom':
+        peak = str(custom_peak or '').strip() or TIER_LABELS[TIER_PEAK]
+        idle = str(custom_idle or '').strip() or TIER_LABELS[TIER_IDLE]
+        return (peak, idle)
+    return (TIER_LABELS[TIER_PEAK], TIER_LABELS[TIER_IDLE])
+
+
+def pricing_hint(now=None, holidays=(), mode='default', custom_peak='',
+                 custom_idle='', color=True):
+    """``DeepSeek 当前空闲 · 下一高峰 09:00``: the sentence a bubble shows.
+
+    Separate from :func:`tier_text` because the capsule has one narrow line and
+    cannot afford "DeepSeek 当前"; the bubble has room, and the extra context is
+    what makes the sentence readable on its own.
+
+    With ``color`` off the caller renders this as plain text: an off-peak line
+    tinted green is a signal someone who turned the tint off asked not to have.
+    """
+    moment = beijing_now(now)
+    current = pricing_tier(moment, holidays)
+    next_tier, target = next_switch(moment, holidays)
+    peak, idle = resolve_tier_labels(mode, custom_peak, custom_idle)
+    label = peak if current == TIER_PEAK else idle
+    upcoming = idle if next_tier == TIER_IDLE else peak
+    when = format_switch_time(moment, target)
+    if not when:
+        return 'DeepSeek 当前%s' % label
+    return 'DeepSeek 当前%s · 下一%s %s' % (label, upcoming, when)
+
+
+#: Colours for the price hint: peak is a warm red, off-peak a green. These are
+#: what the reference project ships, and they are used only when the user leaves
+#: `tier_color_enabled` on.
+TIER_COLOR_PEAK = '#e5484d'
+TIER_COLOR_IDLE = '#30a46c'
+
+
+def tier_color(now=None, mode='default', custom_peak='', custom_idle=''):
+    """The hint colour for the current tier, or ``''`` when tinting is off."""
+    _tier, _when = next_switch(beijing_now(now))
+    return TIER_COLOR_PEAK if pricing_tier(beijing_now(now)) == TIER_PEAK \
+        else TIER_COLOR_IDLE
+
+
 # -- command-facing --------------------------------------------------------
 
 

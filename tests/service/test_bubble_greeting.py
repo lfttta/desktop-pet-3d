@@ -32,6 +32,8 @@ def _v6_document():
     del document['vision']
     # Nor did the v13 island group: a genuine v6 file has no such key.
     del document['island']
+    # The v14 balance group did not exist in v6 either.
+    del document['balance']
     document['scale'] = 0.85
     document['user_name'] = '小周'
     document['expression']['style']['warmth'] = 0.3
@@ -47,7 +49,7 @@ def _write(tmp_path, document):
 
 
 def test_v9_defaults_keep_bubble_and_greeting_groups():
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     assert DEFAULTS['bubble'] == {
         'enabled': True, 'duration_seconds': 4, 'show_replies': True,
     }

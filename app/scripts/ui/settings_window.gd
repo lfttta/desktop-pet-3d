@@ -263,8 +263,39 @@ const ISLAND_DEFAULTS := {
 	"edge_dock": true,
 	"hover_feedback": true,
 	"card_enabled": true,
+	"style": "dark",
+	"accent": "blue",
+	"opacity": 1.0,
+	"event_effects": true,
 }
 const ISLAND_SCHEMA := 13
+# Mirrors service/settings.py ISLAND_STYLES / ISLAND_ACCENTS.
+const ISLAND_STYLES := {
+	"dark": "深色",
+	"light": "亮色",
+	"glass": "玻璃",
+}
+const ISLAND_ACCENTS := {
+	"blue": "蓝",
+	"green": "绿",
+	"purple": "紫",
+	"pink": "粉",
+	"orange": "橙",
+}
+const BALANCE_SCHEMA := 14
+const BALANCE_TIER_MODES := {
+	"default": "空闲 / 高峰（默认）",
+	"liangwen": "梁文谷 / 梁文峰",
+	"custom": "自定义",
+}
+const BALANCE_TIER_TEXT_MAX := 32
+const BALANCE_DEFAULTS := {
+	"refresh_minutes": 0,
+	"tier_labels_mode": "default",
+	"tier_label_peak": "",
+	"tier_label_idle": "",
+	"tier_color_enabled": true,
+}
 # Mirrors service/settings.py ISLAND_INFO_MODES / ISLAND_CLICK_ACTIONS, plus the
 # labels the page shows.
 const ISLAND_INFO_MODES := {
@@ -410,6 +441,15 @@ var island_hidden_chat: CheckButton
 var island_edge_dock: CheckButton
 var island_hover_feedback: CheckButton
 var island_card_enabled: CheckButton
+var island_style: OptionButton
+var island_accent: OptionButton
+var island_opacity: HSlider
+var island_event_effects: CheckButton
+var balance_refresh: SpinBox
+var balance_tier_mode: OptionButton
+var balance_tier_peak: LineEdit
+var balance_tier_idle: LineEdit
+var balance_tier_color: CheckButton
 var island_info_mode: OptionButton
 var island_custom_text: LineEdit
 var island_click_action: OptionButton
@@ -419,6 +459,8 @@ var island_metric_checks := {}
 # user really changed travel; a key the user never touched is left to the
 # service's stored value.
 var _island_baseline := {}
+## The `balance` group the page was populated with, so the patch stays partial.
+var _balance_baseline := {}
 # The metric order the document arrived with. The checkboxes only express
 # membership, so a saved list keeps this order and appends newly ticked ids —
 # otherwise a pure toggle would silently reshuffle the capsule's segments.
@@ -590,6 +632,7 @@ func _build_basic_page() -> void:
 	hidden_fps = _spin(HIDDEN_FPS_MIN, HIDDEN_FPS_MAX, 1)
 	_row(page, "隐藏帧率", hidden_fps)
 	_build_island_section(page)
+	_build_balance_section(page)
 
 ## The island section lives on the basic page rather than in a tab of its own:
 ## the tab strip is already seven pages wide, and these are five switches plus
@@ -657,6 +700,58 @@ func _build_island_section(page: VBoxContainer) -> void:
 	island_card_enabled.text = "单击时展开详情卡片"
 	island_card_enabled.toggled.connect(func(_on: bool): _refresh_island_controls())
 	_row(page, "详情卡片", island_card_enabled)
+	island_style = OptionButton.new()
+	for value in ISLAND_STYLES.keys():
+		island_style.add_item(ISLAND_STYLES[value])
+		island_style.set_item_metadata(island_style.item_count - 1, value)
+	_row(page, "配色风格", island_style)
+	island_accent = OptionButton.new()
+	for value in ISLAND_ACCENTS.keys():
+		island_accent.add_item(ISLAND_ACCENTS[value])
+		island_accent.set_item_metadata(island_accent.item_count - 1, value)
+	_row(page, "主题色", island_accent)
+	island_opacity = HSlider.new()
+	island_opacity.min_value = 40
+	island_opacity.max_value = 100
+	island_opacity.step = 5
+	island_opacity.value = 100
+	island_opacity.custom_minimum_size = Vector2i(180, 0)
+	_row(page, "不透明度（%）", island_opacity)
+	island_event_effects = CheckButton.new()
+	island_event_effects.text = "回复到达与峰谷切换时弹一下"
+	_row(page, "事件动效", island_event_effects)
+
+## The balance and price-window section: five rows, the same five the reference
+## project ships. There is no "service availability" switch because availability
+## is a field the provider returns, not something a user configures.
+func _build_balance_section(page: VBoxContainer) -> void:
+	_section(page, "余额与服务状态")
+	balance_refresh = SpinBox.new()
+	balance_refresh.min_value = 0
+	balance_refresh.max_value = 1440
+	balance_refresh.step = 5
+	balance_refresh.suffix = " 分钟"
+	balance_refresh.custom_minimum_size = Vector2i(140, 0)
+	balance_refresh.tooltip_text = "0 表示关闭后台刷新；余额仍会在切到余额模式时手动查询一次。"
+	_row(page, "余额自动刷新", balance_refresh)
+	balance_tier_mode = OptionButton.new()
+	for value in BALANCE_TIER_MODES.keys():
+		balance_tier_mode.add_item(BALANCE_TIER_MODES[value])
+		balance_tier_mode.set_item_metadata(balance_tier_mode.item_count - 1, value)
+	balance_tier_mode.item_selected.connect(func(_index: int): _refresh_balance_controls())
+	_row(page, "高峰 / 空闲时段提示", balance_tier_mode)
+	balance_tier_peak = LineEdit.new()
+	balance_tier_peak.max_length = BALANCE_TIER_TEXT_MAX
+	balance_tier_peak.placeholder_text = "高峰文本，例如：梁文峰"
+	_row(page, "高峰自定义文本", balance_tier_peak)
+	balance_tier_idle = LineEdit.new()
+	balance_tier_idle.max_length = BALANCE_TIER_TEXT_MAX
+	balance_tier_idle.placeholder_text = "空闲文本，例如：梁文谷"
+	_row(page, "空闲自定义文本", balance_tier_idle)
+	balance_tier_color = CheckButton.new()
+	balance_tier_color.text = "高峰显示红色、低谷显示绿色"
+	_row(page, "峰谷提示颜色", balance_tier_color)
+
 
 func _build_ai_page() -> void:
 	var page := _page("AI", "AiPage")
@@ -1191,9 +1286,61 @@ func populate(settings: Dictionary) -> void:
 	vision_quiet_start.text = str(vision.get("quiet_start", VISION_DEFAULTS.quiet_start))
 	vision_quiet_end.text = str(vision.get("quiet_end", VISION_DEFAULTS.quiet_end))
 	_populate_island(_group(settings, "island"))
+	_populate_balance(_group(settings, "balance"))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
+
+## Backfills a `balance` group from BALANCE_DEFAULTS, then writes it into the controls.
+##
+## The baseline is kept so the patch stays partial: a save that touched nothing
+## here must not send a `balance` group at all, which an older service would reject.
+func _populate_balance(group: Dictionary) -> void:
+	var resolved: Dictionary = BALANCE_DEFAULTS.duplicate(true)
+	for key in resolved.keys():
+		if group.has(key):
+			resolved[key] = group[key]
+	_balance_baseline = resolved.duplicate(true)
+	balance_refresh.value = float(resolved.refresh_minutes)
+	_select_metadata(balance_tier_mode, str(resolved.tier_labels_mode))
+	balance_tier_peak.text = str(resolved.tier_label_peak)
+	balance_tier_idle.text = str(resolved.tier_label_idle)
+	balance_tier_color.button_pressed = bool(resolved.tier_color_enabled)
+	_refresh_balance_controls()
+
+
+## The `balance` patch: only keys the controls now disagree with the baseline on.
+func _balance_patch() -> Dictionary:
+	if _balance_baseline.is_empty():
+		return {}
+	var current := {
+		"refresh_minutes": int(balance_refresh.value),
+		"tier_labels_mode": _metadata_value(balance_tier_mode, "default"),
+		"tier_label_peak": balance_tier_peak.text.substr(0, BALANCE_TIER_TEXT_MAX),
+		"tier_label_idle": balance_tier_idle.text.substr(0, BALANCE_TIER_TEXT_MAX),
+		"tier_color_enabled": balance_tier_color.button_pressed,
+	}
+	var patch := {}
+	for key in current.keys():
+		if current[key] != _balance_baseline.get(key):
+			patch[key] = current[key]
+	return patch
+
+
+## The two custom-label fields only matter in `custom` mode, so they lock
+## elsewhere instead of inviting edits the service would ignore.
+func _refresh_balance_controls() -> void:
+	if balance_tier_mode == null:
+		return
+	var ready := _service != null and _service_state == "ready"
+	var balance_ready := ready and _supports_schema(BALANCE_SCHEMA)
+	balance_refresh.editable = balance_ready
+	balance_tier_mode.disabled = not balance_ready
+	var custom := _metadata_value(balance_tier_mode, "default") == "custom"
+	balance_tier_peak.editable = balance_ready and custom
+	balance_tier_idle.editable = balance_ready and custom
+	balance_tier_color.disabled = not balance_ready
+
 
 ## The `ai` patch. From schema v12 the group carries an endpoint list, and the
 ## controls edit the selected entry; the flat keys are still sent so a service
@@ -1334,6 +1481,10 @@ func _populate_island(group: Dictionary) -> void:
 	island_edge_dock.button_pressed = bool(resolved.edge_dock)
 	island_hover_feedback.button_pressed = bool(resolved.hover_feedback)
 	island_card_enabled.button_pressed = bool(resolved.card_enabled)
+	island_event_effects.button_pressed = bool(resolved.event_effects)
+	_select_metadata(island_style, str(resolved.style))
+	_select_metadata(island_accent, str(resolved.accent))
+	island_opacity.value = float(resolved.opacity) * 100.0
 	_select_metadata(island_info_mode, str(resolved.info_mode))
 	_select_metadata(island_click_action, str(resolved.click_action))
 	island_custom_text.text = str(resolved.custom_text)
@@ -1375,6 +1526,10 @@ func _island_patch() -> Dictionary:
 		"edge_dock": island_edge_dock.button_pressed,
 		"hover_feedback": island_hover_feedback.button_pressed,
 		"card_enabled": island_card_enabled.button_pressed,
+		"style": _metadata_value(island_style, "dark"),
+		"accent": _metadata_value(island_accent, "blue"),
+		"opacity": island_opacity.value / 100.0,
+		"event_effects": island_event_effects.button_pressed,
 		"info_mode": _metadata_value(island_info_mode, str(ISLAND_DEFAULTS.info_mode)),
 		"custom_text": island_custom_text.text.substr(0, ISLAND_CUSTOM_TEXT_MAX),
 		"click_action": _metadata_value(island_click_action, str(ISLAND_DEFAULTS.click_action)),
@@ -1405,6 +1560,10 @@ func _refresh_island_controls() -> void:
 	island_edge_dock.disabled = not island_ready
 	island_hover_feedback.disabled = not island_ready
 	island_card_enabled.disabled = not island_ready
+	island_style.disabled = not island_ready
+	island_accent.disabled = not island_ready
+	island_opacity.editable = island_ready
+	island_event_effects.disabled = not island_ready
 	# The card switch only means something when a click is supposed to expand:
 	# with `toggle_pet` chosen, a click never reaches the card branch.
 	var expands := _metadata_value(island_click_action, "expand") == "expand"
@@ -1744,6 +1903,11 @@ func _save() -> void:
 		var island_patch := _island_patch()
 		if not island_patch.is_empty():
 			patch["island"] = island_patch
+	# The balance group is schema v14, with the same partial-patch rule.
+	if _supports_schema(BALANCE_SCHEMA):
+		var balance_patch := _balance_patch()
+		if not balance_patch.is_empty():
+			patch["balance"] = balance_patch
 	_apply_autostart()
 	save_requested.emit(patch)
 

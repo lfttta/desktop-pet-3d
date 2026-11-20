@@ -246,7 +246,59 @@ def test_a_weekend_tier_text_points_at_monday():
     assert balance.tier_text(beijing(day=21, hour=10)) == '空闲 → 下周一 09:00'
 
 
-# -- command-facing --------------------------------------------------------
+# -- tier labels -----------------------------------------------------------
+
+
+@pytest.mark.parametrize('mode, peak, idle', [
+    ('default', '高峰', '空闲'),
+    ('liangwen', '梁文峰', '梁文谷'),
+    ('custom', '忙碌', '清闲'),
+])
+def test_the_label_mode_picks_its_word_pair(mode, peak, idle):
+    got = balance.resolve_tier_labels(mode, '忙碌', '清闲')
+    assert got == (peak, idle)
+
+
+@pytest.mark.parametrize('mode, peak, idle', [
+    ('custom', '', ''),          # both blank
+    ('custom', '   ', ''),       # whitespace is blank
+    ('custom', '', '清闲'),       # only the idle word given
+])
+def test_a_blank_custom_word_falls_back_to_the_default(mode, peak, idle):
+    """An empty label would render as a bare arrow with nothing before it."""
+    got = balance.resolve_tier_labels(mode, peak, idle)
+    assert got[0] or got[1]
+    assert '' not in got
+
+
+def test_an_unknown_label_mode_falls_back_to_default():
+    """A hand-edited config must not break the price window."""
+    assert balance.resolve_tier_labels('nonsense') == ('高峰', '空闲')
+
+
+@pytest.mark.parametrize('hour, mode, custom_peak, custom_idle, expected', [
+    (10, 'default', '', '', 'DeepSeek 当前高峰 · 下一空闲 12:00'),
+    (13, 'default', '', '', 'DeepSeek 当前空闲 · 下一高峰 14:00'),
+    (10, 'liangwen', '', '', 'DeepSeek 当前梁文峰 · 下一梁文谷 12:00'),
+    (10, 'custom', '忙时', '闲时', 'DeepSeek 当前忙时 · 下一闲时 12:00'),
+    (10, 'custom', '        ', '', 'DeepSeek 当前高峰 · 下一空闲 12:00'),
+])
+def test_the_pricing_hint_reads_as_a_sentence(hour, mode, custom_peak, custom_idle, expected):
+    assert balance.pricing_hint(beijing(hour=hour), mode=mode,
+                                custom_peak=custom_peak,
+                                custom_idle=custom_idle) == expected
+
+
+def test_the_hint_colour_follows_the_tier():
+    assert balance.tier_color(beijing(hour=10)) == balance.TIER_COLOR_PEAK
+    assert balance.tier_color(beijing(hour=13)) == balance.TIER_COLOR_IDLE
+    assert balance.tier_color(beijing(day=21, hour=10)) == balance.TIER_COLOR_IDLE
+
+
+def test_the_colour_swatches_are_the_documented_pair():
+    assert balance.TIER_COLOR_PEAK == '#e5484d'
+    assert balance.TIER_COLOR_IDLE == '#30a46c'
+
 
 
 class FakeStore:

@@ -24,7 +24,7 @@ def _write(tmp_path, document):
 
 
 def test_v12_defaults_describe_one_endpoint():
-    assert SCHEMA_VERSION == 13
+    assert SCHEMA_VERSION == 14
     ai = DEFAULTS['ai']
     assert type(ai['providers']) is dict
     assert list(ai['providers']) == ['default']
@@ -139,6 +139,8 @@ def test_v11_document_reshapes_the_ai_group(tmp_path):
     v11['schema_version'] = 11
     # The v13 island group did not exist in v11 either.
     del v11['island']
+    # The v14 balance group did not exist in v11 either.
+    del v11['balance']
     v11['ai'] = {
         'provider': 'deepseek', 'base_url': 'https://api.deepseek.com',
         'chat_path': '/v1/chat/completions', 'model': 'deepseek-chat',
@@ -151,14 +153,14 @@ def test_v11_document_reshapes_the_ai_group(tmp_path):
     }
     _write(tmp_path, v11)
     store = SettingsStore(tmp_path)
-    assert store.settings['schema_version'] == 13
+    assert store.settings['schema_version'] == 14
     assert store.settings['ai']['temperature'] == AI_DEFAULTS['temperature']
     assert store.settings['ai']['providers'] == AI_DEFAULTS['providers']
     assert store.settings['ai']['active'] == 'default'
     assert store.settings['ai']['web_search'] == WEB_SEARCH_DEFAULTS
     # Other groups are untouched by the ai reshape.
     assert store.settings['memory'] == DEFAULTS['memory']
-    assert any('schema version 13' in warning for warning in store.warnings)
+    assert any('schema version 14' in warning for warning in store.warnings)
 
 
 @pytest.mark.parametrize('version, dropped', [
@@ -178,6 +180,8 @@ def test_every_older_version_also_gets_the_ai_reshape(tmp_path, version, dropped
     document['schema_version'] = version
     # The v13 island group did not exist in version 6..10 either.
     del document['island']
+    # The v14 balance group did not exist in version 6..10 either.
+    del document['balance']
     for key in ('providers', 'active', 'web_search', 'vision_model', 'thinking',
                 'reasoning_effort'):
         document['ai'].pop(key, None)
@@ -185,7 +189,7 @@ def test_every_older_version_also_gets_the_ai_reshape(tmp_path, version, dropped
         document.pop(key, None)
     _write(tmp_path, document)
     store = SettingsStore(tmp_path)
-    assert store.settings['schema_version'] == 13
+    assert store.settings['schema_version'] == 14
     assert isinstance(store.settings['ai'].get('providers'), dict)
     assert store.settings['ai']['providers'] == AI_DEFAULTS['providers']
     assert store.settings['ai']['active'] == 'default'

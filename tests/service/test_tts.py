@@ -488,7 +488,7 @@ def test_v5_document_without_voice_gains_defaults(tmp_path):
     document = {key: value for key, value in deepcopy(DEFAULTS).items()
                 if key not in ('voice', 'behavior', 'performance',
                                'bubble', 'greeting', 'hotkeys', 'vision',
-                               'island')}
+                               'island', 'balance')}
     document['schema_version'] = 5
     del document['expression']['tone']
     del document['autonomy']['default_quiet_minutes']
@@ -515,6 +515,8 @@ def test_v4_document_without_voice_gains_desktop_and_voice_defaults(tmp_path):
     del document['vision']
     # The v13 island group did not exist in v4 either.
     del document['island']
+    # The v14 balance group did not exist in v4 either.
+    del document['balance']
     del document['autonomy']['cloud_enabled']
     del document['autonomy']['default_quiet_minutes']
     _write_settings(tmp_path, document)

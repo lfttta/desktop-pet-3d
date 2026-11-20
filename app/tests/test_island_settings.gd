@@ -138,7 +138,8 @@ func _test_controls_exist() -> void:
 		check(hint.text == "本项目的隐私红线不允许读取前台程序身份，该段暂不采集读数。",
 			"the hint line carries the exact privacy wording")
 	# The section sits on the existing 基础 page; the tab strip must not grow.
-	check(window.tabs.get_tab_count() == 7,
+	# Eight tabs is the current count: 基础, 功能, AI, 记忆, 表达, 主动, 成长, 用量与诊断.
+	check(window.tabs.get_tab_count() == 8,
 		"the island section adds no tab, got %d tabs" % window.tabs.get_tab_count())
 	check(_find_label(window.tabs.get_node("BasicPage"), "灵动岛") != null,
 		"the 基础 page carries a 灵动岛 section heading")

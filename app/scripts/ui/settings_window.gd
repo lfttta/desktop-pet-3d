@@ -325,6 +325,44 @@ const ISLAND_CUSTOM_TEXT_MAX := 40
 ## is what a frame-rate segment would need. The checkbox stays clickable; it
 ## simply never has a reading behind it, so the explanation is the only hint.
 const ISLAND_FPS_HINT := "本项目的隐私红线不允许读取前台程序身份，该段暂不采集读数。"
+## The features page: one card per module the service can gate.
+##
+## The list is a literal copy of service/settings.py FEATURE_IDS rather than
+## something read from the handshake, because the page must render before the
+## service answers — a card list built from the capabilities table would be
+## empty on a disconnected window and the user would see no switches at all.
+## `test_features_page.gd` pins the two lists against each other.
+##
+## A card is [id, group, label, description, badges]. `badges` is the reference
+## page's warning line: what turning this on actually costs. It is empty for
+## modules that neither go online nor read the screen.
+const FEATURE_SCHEMA := 15
+const FEATURE_CARDS := [
+	["chat", "对话", "聊天", "发送对话、流式回复与取消。", "联网 · 按 token 计费"],
+	["memory", "对话", "记忆", "长期记忆的搜索、修改、归档与压缩。", "整理时可能联网"],
+	["voice", "对话", "朗读", "把回复念出来，用系统语音在本机合成。", ""],
+	["expression", "对话", "台词与语气", "本地台词库、语气风格与表情短语。", ""],
+	["vision", "感知", "识屏", "截图理解与主动识屏。", "联网 · 要 AI 密钥 · 读屏幕"],
+	["desktop", "感知", "桌面感知", "全屏 / 免打扰 / 锁屏 / 空闲四态，决定什么时候适合说话。", "只读四种状态"],
+	["island", "感知", "灵动岛", "顶部胶囊的指标与余额显示。", "余额会联网"],
+	["autonomy", "感知", "主动行为", "自发问候与主动消息。", "联网 · 云端主动消息计费"],
+	["state", "角色", "心情状态", "心情、精力与表情呈现。", ""],
+	["growth", "角色", "性格成长", "从长期互动里提出性格调整建议，需手动批准。", ""],
+	["timers", "工具", "提醒", "定时提醒，到点弹气泡。", ""],
+	["usage", "工具", "用量", "Token 用量与费用报表。", ""],
+	["diag", "工具", "诊断导出", "导出脱敏的诊断包，不含对话与密钥。", ""],
+]
+## Group order on the page. A module whose group is not listed here would
+## silently lose its card, so the test pins the two sets against each other.
+const FEATURE_GROUP_ORDER := ["对话", "感知", "角色", "工具"]
+## The shortcuts above the cards. "推荐套件" is this project's answer to the
+## reference preset: the modules that make the pet feel alive without reading
+## the screen or spending money. Voice is in it because synthesis is local;
+## vision and autonomy are not, because both cost money.
+const FEATURE_SUITE_RECOMMENDED := ["chat", "memory", "voice", "expression",
+	"state", "timers", "island", "desktop"]
+const FEATURE_INFO_LINE := "关掉的是整个模块：菜单入口和后台能力一起停用。重启前已经发出的请求不受影响。"
+const FEATURE_CORE_LINE := "始终开启、不可关闭：3D 渲染与动作、拖拽与点击互动、气泡显示、设置与更新。"
 
 var tabs: TabContainer
 var name_input: LineEdit
@@ -465,6 +503,13 @@ var _balance_baseline := {}
 # membership, so a saved list keeps this order and appends newly ticked ids —
 # otherwise a pure toggle would silently reshuffle the capsule's segments.
 var _island_metric_order: Array = []
+## The `features` group the page was populated with, so the patch stays partial.
+## An upgraded file has no group at all, and then the baseline is the default
+## list: the page would otherwise show every card off.
+var _features_baseline: Array = []
+# One CheckButton per module id, keyed by id rather than by index so the page can
+# address a card without depending on the section layout.
+var _feature_checks := {}
 var _service
 var _requests := {}
 var _service_state := "stopped"
@@ -540,6 +585,7 @@ func _ready() -> void:
 	tabs.custom_minimum_size = Vector2(0, 300)
 	column.add_child(tabs)
 	_build_basic_page()
+	_build_features_page()
 	_build_ai_page()
 	_build_memory_page()
 	_build_expression_page()
@@ -587,6 +633,170 @@ func _page(title: String, node_name: String) -> VBoxContainer:
 	page.add_theme_constant_override("separation", 10)
 	scroll.add_child(page)
 	return page
+
+## The 功能 page: an explanation, three shortcuts, then one card per module.
+##
+## Cards rather than rows because a module switch is not a per-key preference —
+## one key holds a whole set, and a `_row()` with a label on the left would invite
+## the reader to think each module has its own setting. The card also has room
+## for the cost line, which a one-line row cannot carry.
+##
+## The page goes second in the tab strip, right after 基础: it is a map of what
+## the app does, so it should be reachable before the reader drills into any one
+## feature's tuning.
+func _build_features_page() -> void:
+	var page := _page("功能", "FeaturesPage")
+	var info := Label.new()
+	info.text = FEATURE_INFO_LINE
+	info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	page.add_child(info)
+	var shortcuts := HBoxContainer.new()
+	for entry in [["推荐套件", _features_apply_recommended],
+			["全部开启", _features_enable_all],
+			["全部关闭", _features_disable_all]]:
+		var button := Button.new()
+		button.text = str(entry[0])
+		button.pressed.connect(entry[1])
+		shortcuts.add_child(button)
+	page.add_child(shortcuts)
+	# One section per group, in FEATURE_GROUP_ORDER. Cards are built from
+	# FEATURE_CARDS rather than from the id order so the page never shows a
+	# section whose heading has no card under it.
+	for group in FEATURE_GROUP_ORDER:
+		var cards := _feature_cards_in(group)
+		if cards.is_empty():
+			continue
+		_section(page, str(group))
+		for card in cards:
+			_build_feature_card(page, card)
+	var core := Label.new()
+	core.text = FEATURE_CORE_LINE
+	core.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	core.add_theme_color_override("font_color", Color("8b98a8"))
+	page.add_child(core)
+
+## The cards of one group, in FEATURE_CARDS order.
+##
+## Split out so the test can assert the grouping without walking the node tree:
+## a card in an unknown group would be dropped silently, and this is the one
+## place that decision is made.
+static func _feature_cards_in(group: String) -> Array:
+	var result: Array = []
+	for card in FEATURE_CARDS:
+		if str(card[1]) == group:
+			result.append(card)
+	return result
+
+func _build_feature_card(page: VBoxContainer, card: Array) -> void:
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 2)
+	var head := HBoxContainer.new()
+	var title := Label.new()
+	title.text = str(card[2])
+	title.add_theme_font_size_override("font_size", 16)
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(title)
+	# The cost line sits at the head, not under the description: it is the
+	# sentence that decides whether a module is worth switching on, and a hint
+	# line under a long description is the part readers skip.
+	var badges := str(card[4])
+	if not badges.is_empty():
+		var badge := Label.new()
+		badge.text = badges
+		badge.add_theme_color_override("font_color", Color("d8a657"))
+		head.add_child(badge)
+	var check := CheckButton.new()
+	check.text = "启用"
+	check.toggled.connect(func(_on: bool): _refresh_features_controls())
+	head.add_child(check)
+	box.add_child(head)
+	var desc := Label.new()
+	desc.text = str(card[3])
+	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	desc.add_theme_color_override("font_color", Color("8b98a8"))
+	box.add_child(desc)
+	page.add_child(box)
+	_feature_checks[str(card[0])] = check
+
+## The `features.enabled` list the checkboxes currently describe, in card order.
+##
+## Order is the page's, not the stored one: the service treats the list as a set
+## (a module is on or off), and a saved list that matched the page is easier to
+## diff against the baseline than one reshuffled by the previous save.
+func _features_value() -> Array:
+	var result: Array = []
+	for card in FEATURE_CARDS:
+		var id := str(card[0])
+		if _feature_checks.has(id) and (_feature_checks[id] as CheckButton).button_pressed:
+			result.append(id)
+	return result
+
+func _features_populate(stored: Variant) -> void:
+	var enabled: Array = []
+	if stored is Array:
+		# Unknown ids are dropped rather than kept: the service rejects them, so
+		# keeping one would only build a patch that cannot be saved. A module this
+		# build does not know about simply has no card to show it on.
+		for item in stored:
+			var id := str(item)
+			if FEATURE_CARDS_IDS.has(id) and not enabled.has(id):
+				enabled.append(id)
+	else:
+		# No group at all: an upgraded document. Show every card on, which is
+		# what the service does with an absent group.
+		enabled = FEATURE_CARDS_IDS.duplicate()
+	_features_baseline = enabled.duplicate()
+	for card in FEATURE_CARDS:
+		var id := str(card[0])
+		(_feature_checks[id] as CheckButton).button_pressed = enabled.has(id)
+	_refresh_features_controls()
+
+## The ids of every card, kept as a class-level constant so the membership test
+## above is one lookup instead of a scan over FEATURE_CARDS per stored item.
+const FEATURE_CARDS_IDS := ["chat", "memory", "voice", "expression", "vision",
+	"desktop", "island", "autonomy", "state", "growth", "timers", "usage", "diag"]
+
+## The `features` patch: the whole list, and only when it differs from what the
+## page was populated with. A set is one value, so a single switch cannot be
+## patched without resending the rest.
+func _features_patch() -> Dictionary:
+	if _features_baseline.is_empty():
+		return {}
+	var current := _features_value()
+	if current == _features_baseline:
+		return {}
+	return {"enabled": current}
+
+func _features_apply_recommended() -> void:
+	_features_set(FEATURE_SUITE_RECOMMENDED)
+
+func _features_enable_all() -> void:
+	_features_set(FEATURE_CARDS_IDS)
+
+func _features_disable_all() -> void:
+	_features_set([])
+
+## Writes one set into the checkboxes. `toggled` would fire once per box and
+## each handler would refresh the page, so the signals are muted for the bulk
+## write and the refresh happens once at the end.
+func _features_set(enabled: Array) -> void:
+	for card in FEATURE_CARDS:
+		var id := str(card[0])
+		var check: CheckButton = _feature_checks[id]
+		check.set_pressed_no_signal(enabled.has(id))
+	_refresh_features_controls()
+
+func _refresh_features_controls() -> void:
+	if _feature_checks.is_empty():
+		return
+	var ready := _service != null and _service_state == "ready"
+	var features_ready := ready and _supports_schema(FEATURE_SCHEMA)
+	for card in FEATURE_CARDS:
+		var check: CheckButton = _feature_checks[str(card[0])]
+		check.disabled = not features_ready
+		# A module that cannot answer at all is still switchable: the switch is
+		# about the module, and `available: false` in the handshake can also mean
+		# the user switched it off, so greying the card would be circular.
 
 func _build_basic_page() -> void:
 	var page := _page("基础", "BasicPage")
@@ -1287,9 +1497,21 @@ func populate(settings: Dictionary) -> void:
 	vision_quiet_end.text = str(vision.get("quiet_end", VISION_DEFAULTS.quiet_end))
 	_populate_island(_group(settings, "island"))
 	_populate_balance(_group(settings, "balance"))
+	_features_populate(_features_stored(settings))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
+
+## The stored `features.enabled` list, or `null` when the document has no group.
+##
+## Read from the raw document rather than through `_group()` because `_group()`
+## cannot tell "absent" from "present but empty": absent must mean every module
+## on, while an explicit empty list means the user switched everything off.
+func _features_stored(settings: Dictionary) -> Variant:
+	var group: Variant = settings.get("features")
+	if not group is Dictionary:
+		return null
+	return group.get("enabled")
 
 ## Backfills a `balance` group from BALANCE_DEFAULTS, then writes it into the controls.
 ##
@@ -1908,6 +2130,12 @@ func _save() -> void:
 		var balance_patch := _balance_patch()
 		if not balance_patch.is_empty():
 			patch["balance"] = balance_patch
+	# The features group is schema v15, with the same partial-patch rule: a set
+	# is one value, so it travels whole or not at all.
+	if _supports_schema(FEATURE_SCHEMA):
+		var features_patch := _features_patch()
+		if not features_patch.is_empty():
+			patch["features"] = features_patch
 	_apply_autostart()
 	save_requested.emit(patch)
 
@@ -2257,6 +2485,9 @@ func _refresh_controls() -> void:
 	# when it sees the key, so its controls lock rather than offer a save that
 	# cannot land.
 	_refresh_island_controls()
+	# The features group is schema v15, same rule: the cards lock rather than
+	# offer a save the connected service would reject.
+	_refresh_features_controls()
 	vision_status.text = vision_hint(ready, _supports_schema(11), _vision_available,
 		vision_enabled.button_pressed, _ai_available)
 	if not ready:

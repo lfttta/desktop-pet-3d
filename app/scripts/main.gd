@@ -1061,8 +1061,15 @@ func _apply_island_settings() -> void:
 	# deadline into the past is what makes the very next tick ask.
 	if String(island_window.info_mode) == "balance" and _island_balance_pending.is_empty():
 		_island_balance_due = 0
-	if not bool(group.get("enabled", true)):
+	# `enabled` both ways: switching it on has to bring the capsule back without a
+	# restart, and switching it off has to take it away immediately.
+	if bool(group.get("enabled", true)):
+		if not island_window.visible:
+			_open_island()
+	else:
 		island_window.visible = false
+		if island_card != null:
+			island_card.close()
 
 
 func _apply_behavior_settings() -> void:

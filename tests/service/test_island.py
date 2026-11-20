@@ -348,6 +348,39 @@ def test_an_unsupported_gpu_is_unsupported_and_takes_no_space():
     assert value is None
 
 
+def test_an_unsupported_gpu_stays_unsupported_across_samples():
+    """A capability answer must not decay back into "still sampling"."""
+    s, _, _ = make_sampler([reading(gpu=sampler.UNSUPPORTED),
+                            reading(gpu=sampler.UNSUPPORTED)])
+    s.reading()
+    assert s.reading()['gpu'][0] == segments.STATE_UNSUPPORTED
+
+
+def test_a_non_windows_platform_reports_gpu_as_unsupported():
+    """The capability is absent there, which is not the same as "no reading yet".
+
+    Without this the segment sits on ``--`` for the life of the process on a
+    machine that will never produce a number, instead of being dropped with its
+    reason shown in the card.
+    """
+    backend = metrics.WindowsMetricsBackend()
+    monkeypatched = {'platform': 'linux'}
+    original = metrics.sys.platform
+    metrics.sys.platform = 'linux'
+    try:
+        raw = backend._read()
+    finally:
+        metrics.sys.platform = original
+    assert isinstance(raw, dict)
+    assert raw['gpu'] == metrics.GPU_UNSUPPORTED
+    assert raw['cpu'] is None and raw['mem'] is None and raw['net'] is None
+
+
+def test_the_sampler_and_the_backend_agree_on_the_word():
+    """Two modules spelling "unsupported" differently would be a silent bug."""
+    assert sampler.UNSUPPORTED == metrics.GPU_UNSUPPORTED
+
+
 # -- degradation -----------------------------------------------------------
 
 

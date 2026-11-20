@@ -21,8 +21,9 @@ from . import metrics, segments
 SAMPLE_INTERVAL_SECONDS = 1.0
 SUBSCRIBER_LEASE_SECONDS = 5.0
 
-#: Raw backend value meaning "this machine has no such counter at all".
-UNSUPPORTED = 'unsupported'
+#: Raw backend value meaning "this machine has no such counter at all". Re-exported
+#: from :mod:`metrics` so the two modules cannot drift apart on the spelling.
+UNSUPPORTED = metrics.GPU_UNSUPPORTED
 
 
 def _pair(value):

@@ -303,4 +303,18 @@ func _test_auto_collapse() -> void:
 	_advance(card, 200)
 	card._process(0.016)
 	check(not card.is_open(), "the restarted countdown still closes it")
+
+	# A re-entrant `open_at` must not push the deadline forward: `main` calls it
+	# once a second, so re-arming there would mean the card never folds away.
+	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
+	check(card.is_open(), "open_at opens the card")
+	var deadline: int = card._auto_collapse_due
+	_advance(card, 2000)
+	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
+	check(card._auto_collapse_due == deadline,
+		"a re-entrant open_at keeps the original deadline (%d vs %d)"
+		% [card._auto_collapse_due, deadline])
+	_advance(card, Card.AUTO_COLLAPSE_MS)
+	card._process(0.016)
+	check(not card.is_open(), "the card still closes despite repeated open_at")
 	card.free()

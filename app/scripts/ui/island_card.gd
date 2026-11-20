@@ -488,13 +488,20 @@ func _font_height(font_size: int) -> int:
 ## button press and makes the whole card flicker.
 func open_at(capsule_rect: Rect2i, work: Rect2i) -> void:
 	_ensure_nodes()
-	if not visible or _content_signature() != _last_signature:
+	var was_visible := visible
+	if not was_visible or _content_signature() != _last_signature:
 		refresh()
 	var rect := card_rect_for(capsule_rect, Vector2i(_card_width, _card_height), work)
 	position = rect.position
 	size = rect.size
 	visible = true
-	_arm_auto_collapse()
+	# The collapse clock is armed only when the card becomes visible, never on a
+	# re-entrant `open_at`: `main` calls this once a second, so re-arming here
+	# would push the deadline forward forever and the card would never fold itself
+	# away. A pointer that stays on the card keeps it open through the pause path
+	# instead.
+	if not was_visible and _auto_collapse_due == 0:
+		_arm_auto_collapse()
 
 
 ## Everything the card's contents depend on, as one comparable string. The clock

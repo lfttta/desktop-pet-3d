@@ -282,15 +282,32 @@ func _clear_row() -> void:
 # -- rendering --------------------------------------------------------------
 
 ## Rebuilds the visible row from the current settings and status.
+##
+## A docked strip draws no row at all, so there is nothing to rebuild: the nodes
+## stay hidden and the sample is still recorded for the card. Skipping the rebuild
+## also keeps the folded set stable while docked, which is what the card reads.
 func _render() -> void:
 	_ensure_nodes()
 	var segments := compose_segments()
 	_visible_segments = segments
+	if _mode == "docked" and not _hover_peek:
+		# The strip is showing; the row will be rebuilt when it slides out.
+		return
+	_render_row()
+
+
+## Builds the row nodes and sizes the capsule to them.
+##
+## Separate from `_render` because `_slide_out` needs it without the dock gate:
+## while the strip is showing nothing is built, so the first slide-out has to
+## construct the row before it can know how big the capsule will be.
+func _render_row(apply_size := true) -> void:
 	var available := available_width()
-	var plan := plan_row(segments, available, _measure)
+	var plan := plan_row(_visible_segments, available, _measure)
 	_folded_ids = plan.get("folded", [])
-	_render_plan(segments, plan)
-	_fit_width(plan)
+	_render_plan(_visible_segments, plan)
+	if apply_size:
+		_fit_width(plan)
 
 
 ## The metric ids the current plan folded into the `+N` chip.
@@ -769,8 +786,17 @@ static func anchored_x(x: int, width: int, new_width: int,
 	return int(round(center - float(new_width) / 2.0))
 
 
+## Sizes the window to the row, unless the capsule is docked.
+##
+## A docked capsule is a 16 px strip: its window size belongs to the strip, not
+## to the row it would like to show. Re-applying the capsule size here would undo
+## the dock on the very next sample — and samples arrive once a second, so the
+## strip would visibly pop back to a full capsule every second.
 func _fit_width(plan: Dictionary) -> void:
 	if not _built:
+		return
+	if _mode == "docked":
+		# The strip's own geometry is owned by `_enter_dock` / `_slide_out`.
 		return
 	var width := maxi(MIN_WIDTH, int(plan.get("width", MIN_WIDTH)))
 	var height := CAPSULE_HEIGHT + CAPSULE_INSET * 2
@@ -1125,6 +1151,29 @@ static func docked_capsule_rect_for(strip: Rect2i, edge: String, work: Rect2i,
 	return Rect2i(strip.position, capsule_size)
 
 
+## Leaves the docked state and puts the capsule back where it can be used.
+##
+## The strip's own rect tells the capsule where to return: sliding out from it
+## keeps the capsule at the edge the user docked it to, which is where they last
+## chose to have it. `dock_edge` is cleared too, so a later re-open does not
+## silently re-dock.
+func _release_dock() -> void:
+	_hover_peek = false
+	_dock_back_due = 0
+	if _strip_rect.size.x > 0:
+		var work := _current_work_area()
+		var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(compose_segments(), _measure)),
+			CAPSULE_HEIGHT + CAPSULE_INSET * 2)
+		var rect := docked_capsule_rect_for(_strip_rect, dock_edge, work, capsule_size)
+		size = rect.size
+		position = rect.position
+	_strip_rect = Rect2i()
+	_mode = "normal"
+	dock_edge = "none"
+	_apply_normal_geometry()
+	_render()
+
+
 func is_docked() -> bool:
 	return _mode == "docked"
 
@@ -1213,7 +1262,12 @@ func _slide_out() -> void:
 	# Remember the strip where it really is, not where the capsule is now: the
 	# capsule has already moved away from the strip by the time this runs.
 	var strip := _strip_rect if _strip_rect.size.x > 0 else Rect2i(position, size)
-	var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(compose_segments(), _measure)),
+	# The row was never built while the strip was showing, so build it now — the
+	# width has to be known before the capsule's place can be computed. Sizing is
+	# skipped: `_fit_width` refuses while docked, and the rect below sets the
+	# size from the strip's own geometry.
+	_render_row(false)
+	var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(_visible_segments, _measure)),
 		CAPSULE_HEIGHT + CAPSULE_INSET * 2)
 	var rect := docked_capsule_rect_for(strip, dock_edge, work, capsule_size)
 	_strip_rect = strip
@@ -1397,6 +1451,11 @@ func apply_settings(group: Dictionary) -> void:
 		metric_ids = ["cpu", "mem", "network", "gpu"]
 	_last_clock_key = ""
 	if _built:
+		# Switching edge docking off has to release a capsule that is already
+		# docked: leaving it as a strip while the switch reads "off" would look
+		# like the setting did nothing.
+		if not edge_dock and _mode == "docked":
+			_release_dock()
 		_render()
 
 

@@ -69,6 +69,10 @@ _ENG_TAG = '_eng_'
 _ENGTYPE_TAG = '_engtype_'
 
 UNKNOWN = 'unknown'
+#: The backend's answer for "this machine has no such counter at all", as opposed
+#: to ``None`` which means "this reading did not work right now". The sampler maps
+#: it to ``STATE_UNSUPPORTED``, which drops the segment instead of waiting on it.
+GPU_UNSUPPORTED = 'unsupported'
 
 
 def counter_delta(current, previous, mask=COUNTER_MASK):
@@ -248,7 +252,10 @@ class WindowsMetricsBackend:
 
     def _read(self):
         if sys.platform != 'win32':
-            return None
+            # Every counter on this platform is missing, and the GPU one is
+            # missing because the capability does not exist — say so, so the
+            # sampler can drop that segment instead of waiting on it forever.
+            return {'cpu': None, 'mem': None, 'net': None, 'gpu': GPU_UNSUPPORTED}
         kernel32 = self._kernel()
         iphlpapi = self._iphlp()
         reading = {
@@ -368,26 +375,34 @@ class WindowsMetricsBackend:
     def _gpu_read(self):
         """One GPU utilisation reading, or ``None`` when it is not available.
 
+        Returns :data:`GPU_UNSUPPORTED` when this machine has no GPU engine
+        counters at all — a non-Windows platform, or a driver that exposes none.
+        That is a *capability* answer, not a "not yet" one: the sampler drops the
+        segment and the card explains why, instead of showing ``--`` forever on a
+        machine that will never produce a number.
+
         The query is opened once and kept: opening it per sample would rebuild
-        the whole instance list every second. A machine with no GPU counters
-        (no driver exposing them) fails at ``PdhAddEnglishCounterW`` and is
-        remembered as ``None`` for the rest of the process, so the probe cost is
-        paid once rather than once per second.
+        the whole instance list every second. The unsupported verdict is
+        remembered for the rest of the process, so the probe cost is paid once
+        rather than once per second.
         """
+        if sys.platform != 'win32':
+            self._gpu_query = False
+            return GPU_UNSUPPORTED
         pdh = self._pdh_api()
         if self._gpu_query is False:
-            return None
+            return GPU_UNSUPPORTED
         if self._gpu_query is None:
             query = ctypes.c_void_p()
             counter = ctypes.c_void_p()
             if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != ERROR_SUCCESS:
                 self._gpu_query = False
-                return None
+                return GPU_UNSUPPORTED
             if pdh.PdhAddEnglishCounterW(query, GPU_COUNTER_PATH, 0,
                                          ctypes.byref(counter)) != ERROR_SUCCESS:
                 pdh.PdhCloseQuery(query)
                 self._gpu_query = False
-                return None
+                return GPU_UNSUPPORTED
             self._gpu_query = (query, counter)
         query, counter = self._gpu_query
         if pdh.PdhCollectQueryData(query) != ERROR_SUCCESS:

@@ -54,6 +54,8 @@ func _run() -> void:
 	_test_dock_edges()
 	await _test_dock_enter_and_slide_out()
 	await _test_dock_back_after_pointer_leaves()
+	await _test_docked_strip_survives_samples()
+	await _test_edge_dock_off_releases_the_strip()
 	await _test_drag_threshold_and_click()
 	await _test_drag_persistence()
 	await _test_config_round_trip()
@@ -517,6 +519,75 @@ func _test_dock_back_after_pointer_leaves() -> void:
 	check(island.size.y == Island.STRIP_THICKNESS,
 		"the closed peek is a strip again, got %d" % island.size.y)
 	check(island.position == strip.position, "the strip returns to its own place")
+	island.free()
+
+
+## A docked strip must survive incoming samples.
+##
+## `apply_status` runs once a second and calls `_render`, which used to re-apply
+## the capsule size unconditionally — the 16 px strip popped back to a 44 px
+## capsule every second, so docking never held. The strip's size belongs to the
+## dock, not to the row.
+func _test_docked_strip_survives_samples() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island._enter_dock("top", work)
+	var docked_size := island.size
+	check(docked_size.y == Island.STRIP_THICKNESS,
+		"entering a dock makes a strip, got height %d" % docked_size.y)
+
+	# Two samples in a row: neither may resize the strip.
+	island.apply_status({"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "12%",
+		"max_text": "888", "label": "CPU"}}})
+	check(island.size == docked_size,
+		"a sample does not resize the docked strip (%s -> %s)" % [docked_size, island.size])
+	island.apply_status({"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "99%",
+		"max_text": "888", "label": "CPU"}}})
+	check(island.size == docked_size, "a second sample keeps the strip's size")
+	check(island.is_docked(), "the capsule is still docked after samples")
+
+	# Sliding out builds the row that was never built while docked.
+	island._slide_out()
+	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
+		"the slid-out capsule is full height, got %d" % island.size.y)
+	check(island.row.get_child_count() > 0,
+		"the slide-out builds the row the strip never drew")
+	check(island.is_docked(), "sliding out keeps the dock state")
+	island.free()
+
+
+## Turning edge docking off has to release a capsule that is already docked.
+##
+## The switch reading "off" while the capsule still sits as a strip is the
+## setting appearing to do nothing.
+func _test_edge_dock_off_releases_the_strip() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island._enter_dock("left", work)
+	check(island.is_docked(), "the capsule starts docked")
+
+	island.apply_settings({"edge_dock": false})
+	check(not island.is_docked(), "switching edge docking off releases the dock")
+	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
+		"the released capsule is full height, got %d" % island.size.y)
+	check(String(island.dock_edge) == "none", "the released dock edge is cleared")
+
+	# Switching it back on does not re-dock by itself: docking is a drag result.
+	island.apply_settings({"edge_dock": true})
+	check(not island.is_docked(),
+		"switching edge docking back on does not re-dock on its own")
 	island.free()
 
 

@@ -144,7 +144,7 @@ Python（3.13.14）：
 python -m pytest tests/service tests/assets -q
 ```
 
-当前基线：`1123 passed, 4 skipped`（2026-11-19 实测）。
+当前基线：`1435 passed, 4 skipped`（2026-11-20 实测；两条已知的非代码失败见下）。
 
 Godot headless（在仓库根执行）：
 
@@ -153,7 +153,14 @@ Godot headless（在仓库根执行）：
 "%GODOT%" --headless --path app --script res://tests/test_action_wiring.gd
 ```
 
-完整套件清单以 `tools/build_stage2.py` 为准；当前 31 个套件全部 `failures=0`，另加 `main.gd --check-only`、`verify_recovery.gd` 与 `verify_recovery_runtime.gd`。首次从零克隆后要先 `--headless --path app --import` 生成 `.godot` 导入缓存，否则角色模型加载失败会让 `bubble_input`、`pet_interactions`、`greeting`、`emotion_presenter` 四个套件报失败——那是缺缓存，不是代码坏。
+完整套件清单以 `tools/build_stage2.py` 为准；当前 33 个套件全部 `failures=0`，另加 `main.gd --check-only`、`verify_recovery.gd` 与 `verify_recovery_runtime.gd`。首次从零克隆后要先 `--headless --path app --import` 生成 `.godot` 导入缓存，否则角色模型加载失败会让 `bubble_input`、`pet_interactions`、`greeting`、`emotion_presenter` 四个套件报失败——那是缺缓存，不是代码坏。
+
+### 两条已知的非代码失败
+
+这两个在未改动的 `main` 上同样失败，不要当成回归：
+
+- `test_memory_vector_window.py::test_rank_speed_absolute_cap_and_fused_ratio` 断言 fused 余弦比参照实现快 3 倍以上，实测随机器负载落在 2.8~3.1 之间，是计时抖动。
+- `test_unified_contracts.py::test_repository_ships_exactly_one_character` 因 `app/models/nailong.glb` 存在而失败；那是工作区里未提交的角色素材，不属于任何一次提交。
 
 完整构建（原生编译、PyInstaller、Godot 导出、整包验收）需要本机工具链：
 

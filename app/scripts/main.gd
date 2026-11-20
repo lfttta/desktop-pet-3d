@@ -5,6 +5,7 @@ const ServiceClient = preload("res://scripts/service_client.gd")
 const SettingsWindow = preload("res://scripts/ui/settings_window.gd")
 const ChatWindow = preload("res://scripts/ui/chat_window.gd")
 const IslandWindow = preload("res://scripts/ui/island.gd")
+const IslandCard = preload("res://scripts/ui/island_card.gd")
 const EmotionPresenter = preload("res://scripts/state/emotion_presenter.gd")
 const TtsPlayer = preload("res://scripts/audio/tts_player.gd")
 const Hotkeys = preload("res://scripts/platform/hotkeys.gd")
@@ -63,6 +64,9 @@ var data_directory := ""
 var settings_window: Window
 var chat_window: Window
 var island_window: Window
+## The expand card that hangs under the capsule. Created eagerly but kept hidden
+## until a click asks for it.
+var island_card: Window
 var emotion_presenter: Node
 var tts_player: Node
 var notice: AcceptDialog
@@ -110,6 +114,14 @@ var _island_poll_ms := -1000
 ## Transport request id of the island.status in flight, or "" when none. A slow
 ## sample must not stack one request on top of another.
 var _island_pending := ""
+## Ticks of the last island.balance poll, and the request id in flight.
+##
+## The balance costs a network round trip, so it is polled far less often than
+## the local counters: every five minutes while the balance is on screen, plus
+## once right after a settings change switches the primary segment to it.
+var _island_balance_ms := -1
+var _island_balance_pending := ""
+const ISLAND_BALANCE_INTERVAL_MS := 300000
 ## Whether the in-flight request already had its one waiting attempt. Stopping
 ## after the first attempt keeps a cooled-down or silenced try from being
 ## retried — and the phrase file re-parsed — on every frame of a long stream.
@@ -402,6 +414,13 @@ func _create_windows() -> void:
 	island_window.config_path = data_directory.path_join("island.json")
 	add_child(island_window)
 	island_window.position_settled.connect(_on_island_position_settled)
+	island_window.clicked.connect(_on_island_clicked)
+	island_window.metrics_changed.connect(_on_island_metrics_changed)
+	island_window.dock_edge_changed.connect(_on_island_dock_edge_changed)
+	island_card = IslandCard.new()
+	island_card.visible = false
+	add_child(island_card)
+	island_card.action_requested.connect(_on_island_card_action)
 	_on_service_status(client.state, client.detail)
 
 ## One `island.status` per second while the island is on screen. The service
@@ -412,15 +431,19 @@ func _poll_island() -> void:
 		return
 	if client == null or client.state != "ready":
 		return
-	if not _island_pending.is_empty():
-		return
 	var now := Time.get_ticks_msec()
-	if now - _island_poll_ms < 1000:
-		return
-	_island_poll_ms = now
-	_island_pending = client.request("island.status", {}, 5.0)
-	if _island_pending.is_empty():
-		island_window.apply_status({})
+	if _island_pending.is_empty() and now - _island_poll_ms >= 1000:
+		_island_poll_ms = now
+		_island_pending = client.request("island.status", {}, 5.0)
+		if _island_pending.is_empty():
+			island_window.apply_status({})
+	# The balance is only worth a round trip while it is the primary segment.
+	if String(island_window.info_mode) == "balance" and _island_balance_pending.is_empty() \
+			and now - _island_balance_ms >= ISLAND_BALANCE_INTERVAL_MS:
+		_island_balance_ms = now
+		_island_balance_pending = client.request("island.balance", {}, 15.0)
+		if _island_balance_pending.is_empty():
+			island_window.apply_balance({"ok": false, "message": "后台服务未连接"})
 
 ## Feeds one status document to the island. The island never shows stale load
 ## as current: a failed poll renders `--` for every metric.
@@ -432,6 +455,89 @@ func _on_island_status(_id: String, type: String, payload: Dictionary) -> void:
 		island_window.apply_status(payload)
 	else:
 		island_window.apply_status({})
+	_refresh_island_card()
+
+## Feeds one balance document, whether it succeeded or named a reason.
+func _on_island_balance(_id: String, type: String, payload: Dictionary) -> void:
+	_island_balance_pending = ""
+	if island_window == null:
+		return
+	if type == "result":
+		island_window.apply_balance(payload)
+	else:
+		island_window.apply_balance({"ok": false,
+			"message": String(payload.get("message", "余额查询失败"))})
+
+## A single click that was not a drag. `click_action` decides what it means:
+##
+## - `toggle_pet`: the pre-island behaviour, show or hide the pet.
+## - `expand`: open the card, which carries the metric detail and the three
+##   shortcuts. With `hidden_chat` on, a click on a hidden pet's capsule opens the
+##   chat instead — that is the one case where the card would be a dead end, since
+##   the card's own 聊天 button is the only way to reach the chat from it.
+func _on_island_clicked() -> void:
+	if island_window == null:
+		return
+	if String(island_window.click_action) == "toggle_pet":
+		_handle_tray(1)
+		return
+	if hidden and bool(island_window.hidden_chat):
+		_open_chat()
+		return
+	_open_island_card()
+
+
+## Opens (or re-arms) the card under the capsule.
+func _open_island_card() -> void:
+	if island_card == null or island_window == null:
+		return
+	island_card.status = island_window.status
+	island_card.capsule_width = island_window.size.x
+	island_card.pet_visible = not hidden
+	var primary: Dictionary = island_window.find_primary()
+	island_card.primary_text = String(primary.get("text", "--"))
+	island_card.tier_text = island_window.tier_line()
+	island_card.status_word = "桌宠已隐藏" if hidden else "空闲"
+	# The card's message line stays empty until the chat window exposes its last
+	# assistant line; reading a private field by reflection is not something this
+	# project does, and an empty line renders as "（暂无最近消息）".
+	island_card.last_message = ""
+	island_card.open_at(Rect2i(island_window.position, island_window.size),
+		_utility_work_area())
+
+
+## Routes the card's three buttons to the same handlers the tray uses.
+func _on_island_card_action(action: String) -> void:
+	match action:
+		"toggle_pet":
+			_handle_tray(1)
+		"chat":
+			_open_chat()
+		"settings":
+			_open_settings()
+		_:
+			pass
+
+
+func _on_island_metrics_changed(metrics: Array) -> void:
+	_save_patch({"island": {"metrics": metrics}}, false)
+
+
+## Keeps an open card in step with the capsule: a new sample must update the
+## numbers the user is looking at, and a moved capsule must not leave the card
+## behind.
+func _refresh_island_card() -> void:
+	if island_card == null or island_window == null or not island_card.visible:
+		return
+	island_card.status = island_window.status
+	island_card.capsule_width = island_window.size.x
+	if island_card != null:
+		island_card.open_at(Rect2i(island_window.position, island_window.size),
+			_utility_work_area())
+
+
+func _on_island_dock_edge_changed(edge: String) -> void:
+	_save_patch({"island": {"dock_edge": edge}}, false)
 
 
 func _on_island_position_settled(_position: Vector2i) -> void:
@@ -441,8 +547,15 @@ func _on_island_position_settled(_position: Vector2i) -> void:
 
 ## Shows the island at its saved spot, or the default top-right corner on a
 ## first run. Called from `_ready` after the work area is known.
+##
+## `island.enabled` is honoured here as well as in `_apply_island_settings`, so a
+## user who switched the capsule off never sees it flash on at startup before
+## the settings document lands.
 func _open_island() -> void:
 	if island_window == null or island_window.visible:
+		return
+	var group: Variant = saved_settings.get("island")
+	if group is Dictionary and not bool((group as Dictionary).get("enabled", true)):
 		return
 	island_window.open(_utility_work_area())
 
@@ -906,6 +1019,7 @@ func _on_settings_received(settings: Dictionary) -> void:
 	_apply_greeting_settings()
 	_apply_voice_settings()
 	_apply_hotkeys(saved_settings)
+	_apply_island_settings()
 	if chat_window:
 		chat_window.update_settings(saved_settings)
 	if emotion_presenter:
@@ -914,6 +1028,24 @@ func _on_settings_received(settings: Dictionary) -> void:
 ## Applies the `behavior` group to the controller. A service older than schema
 ## v6 sends no such group; the defaults then keep walking enabled, which is the
 ## pre-v6 behaviour.
+## Applies the `island` group to the capsule. A service older than schema v13
+## sends no such group; the defaults then keep the capsule showing the clock and
+## the four metrics, which is the behaviour it had before the group existed.
+func _apply_island_settings() -> void:
+	if island_window == null:
+		return
+	var group: Variant = saved_settings.get("island")
+	if not group is Dictionary:
+		group = {}
+	island_window.apply_settings(group)
+	# A switch to the balance segment needs a reading immediately; otherwise the
+	# primary line sits on `余额 --` until the next five-minute poll.
+	if String(island_window.info_mode) == "balance" and _island_balance_pending.is_empty():
+		_island_balance_ms = -1
+	if not bool(group.get("enabled", true)):
+		island_window.visible = false
+
+
 func _apply_behavior_settings() -> void:
 	var group: Variant = saved_settings.get("behavior")
 	if not group is Dictionary:
@@ -930,6 +1062,9 @@ func _on_request_finished(id: String, type: String, payload: Dictionary) -> void
 	# one handler that only acts while the id is still pending.
 	if not _island_pending.is_empty() and id == _island_pending:
 		_on_island_status(id, type, payload)
+		return
+	if not _island_balance_pending.is_empty() and id == _island_balance_pending:
+		_on_island_balance(id, type, payload)
 		return
 	if not _vision_pending.is_empty() and id == _vision_pending:
 		_on_vision_event(id, type, payload)

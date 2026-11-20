@@ -15,6 +15,8 @@ app/main.tscn
       │  └─ animation/action_controller.gd、expression_controller.gd、mouth_driver.gd
       └─ ui/
          ├─ settings_window.gd         基础/AI/记忆/表达/自主/成长/用量 七个分页
+         ├─ island.gd                  顶部胶囊：段组合、盒宽样本、收缩、停靠、悬停、拖拽
+         ├─ island_card.gd             展开卡片：四区三列、三快捷按钮、15s 自动收起
          ├─ chat_window.gd             聊天窗口（流式、停止、重试、记忆候选确认）
          ├─ speech_bubble.gd           头顶气泡，reply_bar.gd 是它的可聚焦输入窗
          └─ action_preview.gd          动作/表情预览入口（--review）
@@ -32,6 +34,10 @@ service/features/__init__.py           能力表（每个模块自带 CAPABILITY
 service/features/*.py                  各能力命令实现
 service/persona.py                     人格目录与提示词边界
 service/settings.py                    设置校验、原子写、schema 迁移
+service/island/segments.py             灵动岛段契约：段 id、五态、盒宽样本、阈值滞回、格式化（零 ctypes）
+service/island/metrics.py              Win32 计数器（cpu/mem/net/PDH GPU），标准库 only
+service/island/sampler.py              租约式采样器与 tick 钩子
+service/island/balance.py              余额查询与 DeepSeek 峰谷计价窗口（纯本地计算）
 service/vision.py                      截屏、PNG 编码、识屏命令与主动截屏
 service/desktop/monitor.py             只读桌面注意力采样
 service/behavior/proactive.py          桌面感知调度器与云端主动消息
@@ -126,7 +132,7 @@ git diff --check
 
 `--import` 那步只在缺 `app/.godot` 时需要（新克隆或被清理过），它会生成角色模型的导入缓存；缺缓存时 `bubble_input`、`pet_interactions`、`greeting`、`emotion_presenter` 会报 `godette.vrm` 加载失败，看起来像代码坏了。
 
-聚焦测试通过不等于整包验收；整包清单以 `tools/build_stage2.py` 为准（当前 31 个 Godot 套件 + `verify_recovery` + `verify_recovery_runtime` + 渲染与打包）。新增 Godot 测试必须同步加进该清单，否则它永远跑不到门禁。
+聚焦测试通过不等于整包验收；整包清单以 `tools/build_stage2.py` 为准（当前 33 个 Godot 套件 + `verify_recovery` + `verify_recovery_runtime` + 渲染与打包）。新增 Godot 测试必须同步加进该清单，否则它永远跑不到门禁。
 
 ## 6. 分支与合并
 

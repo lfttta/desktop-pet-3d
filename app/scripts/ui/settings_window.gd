@@ -248,6 +248,50 @@ const VISION_MAX_PER_DAY_MAX := 96
 # The service hands `vision.model` to the provider as-is; an empty value means
 # "use ai.model", which is why the placeholder names the chat model instead.
 const VISION_MODEL_MAX_CHARS := 200
+# Mirrors service/settings.py ISLAND_DEFAULTS. The island group is schema v13;
+# an older service rejects the whole patch when it sees the key. `dock_edge` is
+# deliberately not here: the island window writes it when a drag settles on an
+# edge, and the settings page must never submit a value it does not own.
+const ISLAND_DEFAULTS := {
+	"enabled": true,
+	"show_info": true,
+	"show_status": true,
+	"info_mode": "time",
+	"custom_text": "",
+	"click_action": "expand",
+	"hidden_chat": true,
+	"edge_dock": true,
+}
+const ISLAND_SCHEMA := 13
+# Mirrors service/settings.py ISLAND_INFO_MODES / ISLAND_CLICK_ACTIONS, plus the
+# labels the page shows.
+const ISLAND_INFO_MODES := {
+	"time": "当前时间",
+	"balance": "余额数值",
+	"balance_tier": "余额峰谷",
+	"custom": "自定义短文本",
+}
+const ISLAND_CLICK_ACTIONS := {
+	"expand": "展开快捷卡片",
+	"toggle_pet": "切换桌宠显隐",
+}
+# The metric ids service/settings.py accepts, in the page's fixed checkbox
+# order. The stored `metrics` list is a separate thing: its order is the
+# display order, so the checkboxes only decide membership.
+const ISLAND_METRIC_IDS := ["network", "cpu", "mem", "gpu", "fps"]
+const ISLAND_METRIC_LABELS := {
+	"network": "网络",
+	"cpu": "CPU",
+	"mem": "内存",
+	"gpu": "GPU",
+	"fps": "游戏帧率（暂不可用）",
+}
+const ISLAND_DEFAULT_METRICS := ["cpu", "mem", "network", "gpu"]
+const ISLAND_CUSTOM_TEXT_MAX := 40
+## The privacy red line forbids reading the foreground program identity, which
+## is what a frame-rate segment would need. The checkbox stays clickable; it
+## simply never has a reading behind it, so the explanation is the only hint.
+const ISLAND_FPS_HINT := "本项目的隐私红线不允许读取前台程序身份，该段暂不采集读数。"
 
 var tabs: TabContainer
 var name_input: LineEdit
@@ -357,6 +401,24 @@ var vision_max_per_day: SpinBox
 var vision_quiet_start: LineEdit
 var vision_quiet_end: LineEdit
 var vision_status: Label
+var island_enabled: CheckButton
+var island_show_info: CheckButton
+var island_show_status: CheckButton
+var island_hidden_chat: CheckButton
+var island_edge_dock: CheckButton
+var island_info_mode: OptionButton
+var island_custom_text: LineEdit
+var island_click_action: OptionButton
+var island_metric_checks := {}
+# The `island` group the page was last populated with, defaults already
+# backfilled. The save patch diffs the controls against it so only the keys the
+# user really changed travel; a key the user never touched is left to the
+# service's stored value.
+var _island_baseline := {}
+# The metric order the document arrived with. The checkboxes only express
+# membership, so a saved list keeps this order and appends newly ticked ids —
+# otherwise a pure toggle would silently reshuffle the capsule's segments.
+var _island_metric_order: Array = []
 var _service
 var _requests := {}
 var _service_state := "stopped"
@@ -523,6 +585,66 @@ func _build_basic_page() -> void:
 	_row(page, "拖拽帧率", drag_fps)
 	hidden_fps = _spin(HIDDEN_FPS_MIN, HIDDEN_FPS_MAX, 1)
 	_row(page, "隐藏帧率", hidden_fps)
+	_build_island_section(page)
+
+## The island section lives on the basic page rather than in a tab of its own:
+## the tab strip is already seven pages wide, and these are five switches plus
+## three short selectors, not a workflow of their own.
+##
+## `dock_edge` deliberately has no control. The capsule writes it when a drag
+## settles against an edge, and a settings page that showed it could overwrite
+## the position the user just dragged to.
+func _build_island_section(page: VBoxContainer) -> void:
+	_section(page, "灵动岛")
+	island_enabled = CheckButton.new()
+	island_enabled.text = "显示灵动岛"
+	island_enabled.toggled.connect(func(_on: bool): _refresh_island_controls())
+	_row(page, "灵动岛", island_enabled)
+	island_show_info = CheckButton.new()
+	island_show_info.text = "显示主信息"
+	_row(page, "主信息", island_show_info)
+	island_show_status = CheckButton.new()
+	island_show_status.text = "显示状态点"
+	_row(page, "状态点", island_show_status)
+	island_info_mode = OptionButton.new()
+	for value in ISLAND_INFO_MODES.keys():
+		island_info_mode.add_item(ISLAND_INFO_MODES[value])
+		island_info_mode.set_item_metadata(island_info_mode.item_count - 1, value)
+	island_info_mode.item_selected.connect(func(_index: int): _refresh_island_controls())
+	_row(page, "主信息内容", island_info_mode)
+	island_custom_text = LineEdit.new()
+	island_custom_text.max_length = ISLAND_CUSTOM_TEXT_MAX
+	island_custom_text.placeholder_text = "例如：专注中"
+	_row(page, "自定义文本", island_custom_text)
+	var metrics_label := Label.new()
+	metrics_label.text = "指标（勾选的段会显示在灵动岛上）"
+	page.add_child(metrics_label)
+	for id in ISLAND_METRIC_IDS:
+		var box := CheckBox.new()
+		box.text = str(ISLAND_METRIC_LABELS[id])
+		box.toggled.connect(func(_on: bool): _refresh_island_controls())
+		page.add_child(box)
+		island_metric_checks[id] = box
+		if id == "fps":
+			# Not disabled: the id is legal, the segment is simply never fed a
+			# reading. Locking the checkbox would hide the choice the service
+			# accepts, so the hint line says why the numbers stay blank.
+			var hint := Label.new()
+			hint.text = ISLAND_FPS_HINT
+			hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			hint.add_theme_color_override("font_color", Color("8b98a8"))
+			page.add_child(hint)
+	island_click_action = OptionButton.new()
+	for value in ISLAND_CLICK_ACTIONS.keys():
+		island_click_action.add_item(ISLAND_CLICK_ACTIONS[value])
+		island_click_action.set_item_metadata(island_click_action.item_count - 1, value)
+	_row(page, "单击行为", island_click_action)
+	island_hidden_chat = CheckButton.new()
+	island_hidden_chat.text = "桌宠隐藏时单击岛弹对话"
+	_row(page, "隐藏时弹对话", island_hidden_chat)
+	island_edge_dock = CheckButton.new()
+	island_edge_dock.text = "拖到屏幕边缘收成细条"
+	_row(page, "边缘停靠", island_edge_dock)
 
 func _build_ai_page() -> void:
 	var page := _page("AI", "AiPage")
@@ -1056,6 +1178,7 @@ func populate(settings: Dictionary) -> void:
 		float(VISION_MAX_PER_DAY_MIN), float(VISION_MAX_PER_DAY_MAX))
 	vision_quiet_start.text = str(vision.get("quiet_start", VISION_DEFAULTS.quiet_start))
 	vision_quiet_end.text = str(vision.get("quiet_end", VISION_DEFAULTS.quiet_end))
+	_populate_island(_group(settings, "island"))
 	# The schema version decides whether the desktop controls are editable.
 	_refresh_controls()
 	_request_desktop_status()
@@ -1150,6 +1273,122 @@ func _group(settings: Dictionary, name: String) -> Dictionary:
 	if value is Dictionary:
 		return value
 	return {}
+
+
+## Backfills an `island` group from ISLAND_DEFAULTS. A service that predates
+## schema v13 sends no group at all, and a damaged document may send a partial
+## one; either way the page must show usable defaults instead of crashing or
+## leaving stale values from the previous document.
+##
+## Unknown metric ids are dropped rather than shown: the service rejects them,
+## so keeping them would only build a patch that cannot be saved.
+func _island_group(stored: Dictionary) -> Dictionary:
+	var group: Dictionary = {}
+	for key in ISLAND_DEFAULTS.keys():
+		group[key] = stored.get(key, ISLAND_DEFAULTS[key])
+	for key in ["enabled", "show_info", "show_status", "hidden_chat", "edge_dock"]:
+		# `bool(value)` is not a GDScript conversion for arbitrary variants, so a
+		# damaged document gets the default rather than a conversion error.
+		var raw: Variant = group[key]
+		group[key] = raw if raw is bool else bool(ISLAND_DEFAULTS[key])
+	if not ISLAND_INFO_MODES.has(str(group.info_mode)):
+		group.info_mode = str(ISLAND_DEFAULTS.info_mode)
+	if not ISLAND_CLICK_ACTIONS.has(str(group.click_action)):
+		group.click_action = str(ISLAND_DEFAULTS.click_action)
+	group.custom_text = str(group.custom_text).substr(0, ISLAND_CUSTOM_TEXT_MAX)
+	var metrics: Array = []
+	var raw: Variant = stored.get("metrics")
+	if raw is Array:
+		for item in raw:
+			var id := str(item)
+			if ISLAND_METRIC_IDS.has(id) and not metrics.has(id):
+				metrics.append(id)
+	else:
+		metrics = ISLAND_DEFAULT_METRICS.duplicate()
+	group.metrics = metrics
+	return group
+
+
+func _populate_island(group: Dictionary) -> void:
+	var resolved := _island_group(group)
+	_island_baseline = resolved.duplicate(true)
+	# Keep the stored order so a pure membership change never reshuffles the
+	# capsule's segments; newly ticked ids append in checkbox order.
+	_island_metric_order = (resolved.metrics as Array).duplicate()
+	island_enabled.button_pressed = bool(resolved.enabled)
+	island_show_info.button_pressed = bool(resolved.show_info)
+	island_show_status.button_pressed = bool(resolved.show_status)
+	island_hidden_chat.button_pressed = bool(resolved.hidden_chat)
+	island_edge_dock.button_pressed = bool(resolved.edge_dock)
+	_select_metadata(island_info_mode, str(resolved.info_mode))
+	_select_metadata(island_click_action, str(resolved.click_action))
+	island_custom_text.text = str(resolved.custom_text)
+	for id in ISLAND_METRIC_IDS:
+		var box: CheckBox = island_metric_checks[id]
+		box.button_pressed = (resolved.metrics as Array).has(id)
+	_refresh_island_controls()
+
+
+## The saved metric list: the stored order for ids that survived, then any newly
+## ticked id in checkbox order. The service validates membership only, but the
+## list order is the capsule's display order, so it must not be resorted.
+func _island_metrics_value() -> Array:
+	var result: Array = []
+	for id in _island_metric_order:
+		var key := str(id)
+		if island_metric_checks.has(key) and (island_metric_checks[key] as CheckBox).button_pressed:
+			result.append(key)
+	for id in ISLAND_METRIC_IDS:
+		var box: CheckBox = island_metric_checks[id]
+		if box.button_pressed and not result.has(id):
+			result.append(id)
+	return result
+
+
+## The `island` patch: only the keys the controls now disagree with the populated
+## baseline on. `dock_edge` is never included — the island window owns it.
+##
+## `metrics` goes out whole whenever it differs: the list is one value, so a
+## single box cannot be patched without rewriting the rest of the order.
+func _island_patch() -> Dictionary:
+	if _island_baseline.is_empty():
+		return {}
+	var current := {
+		"enabled": island_enabled.button_pressed,
+		"show_info": island_show_info.button_pressed,
+		"show_status": island_show_status.button_pressed,
+		"hidden_chat": island_hidden_chat.button_pressed,
+		"edge_dock": island_edge_dock.button_pressed,
+		"info_mode": _metadata_value(island_info_mode, str(ISLAND_DEFAULTS.info_mode)),
+		"custom_text": island_custom_text.text.substr(0, ISLAND_CUSTOM_TEXT_MAX),
+		"click_action": _metadata_value(island_click_action, str(ISLAND_DEFAULTS.click_action)),
+		"metrics": _island_metrics_value(),
+	}
+	var patch := {}
+	for key in current.keys():
+		if current[key] != _island_baseline.get(key):
+			patch[key] = current[key]
+	return patch
+
+
+## The custom text only matters in `custom` mode, so the field locks everywhere
+## else instead of inviting edits the service would ignore.
+func _refresh_island_controls() -> void:
+	if island_info_mode == null:
+		return
+	var ready := _service != null and _service_state == "ready"
+	var island_ready := ready and _supports_schema(ISLAND_SCHEMA)
+	island_enabled.disabled = not island_ready
+	island_show_info.disabled = not island_ready
+	island_show_status.disabled = not island_ready
+	island_info_mode.disabled = not island_ready
+	island_custom_text.editable = island_ready \
+		and _metadata_value(island_info_mode, "time") == "custom"
+	island_click_action.disabled = not island_ready
+	island_hidden_chat.disabled = not island_ready
+	island_edge_dock.disabled = not island_ready
+	for id in ISLAND_METRIC_IDS:
+		(island_metric_checks[id] as CheckBox).disabled = not island_ready
 
 
 ## The endpoint ids the page currently shows: the stored ones minus pending
@@ -1476,6 +1715,13 @@ func _save() -> void:
 		if _supports_schema(9):
 			expression["tone"] = _expression_tone_value()
 		patch["expression"] = expression
+	# The island group is schema v13, and it is only sent when the page was
+	# populated: a save without a baseline has no diff to compute, and inventing
+	# one would write defaults over a document the page never saw.
+	if _supports_schema(ISLAND_SCHEMA):
+		var island_patch := _island_patch()
+		if not island_patch.is_empty():
+			patch["island"] = island_patch
 	_apply_autostart()
 	save_requested.emit(patch)
 
@@ -1821,6 +2067,10 @@ func _refresh_controls() -> void:
 	web_search_results.editable = endpoints_ready and web_search_enabled.button_pressed
 	web_search_fetch.disabled = not endpoints_ready or not web_search_enabled.button_pressed
 	quiet_button.disabled = not (ready and _autonomy_available)
+	# The island group is schema v13; an older service rejects the whole patch
+	# when it sees the key, so its controls lock rather than offer a save that
+	# cannot land.
+	_refresh_island_controls()
 	vision_status.text = vision_hint(ready, _supports_schema(11), _vision_available,
 		vision_enabled.button_pressed, _ai_available)
 	if not ready:

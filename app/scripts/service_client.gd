@@ -23,8 +23,10 @@ const TERMINAL_EVENTS := ["chat.done", "chat.error", "vision.done", "vision.erro
 # tear down the whole transport: those requests fail locally and the service
 # keeps running. Other commands keep the older behaviour where a timeout is a
 # transport failure. The island poll is a once-per-second ambient reading, so a
-# missed sample must never cost the whole connection.
-const LOCAL_TIMEOUT_COMMANDS := ["chat.send", "state.get", "desktop.status", "island.status", "vision.analyze"]
+# missed sample must never cost the whole connection; the balance query reaches
+# a remote endpoint, so it is exactly the kind of request that can be slow.
+const LOCAL_TIMEOUT_COMMANDS := ["chat.send", "state.get", "desktop.status", "island.status",
+	"island.balance", "vision.analyze"]
 ## Persistent auto-reconnect: 1s, 2s, 4s … capped at 30s. A successful handshake
 ## resets the backoff, so a service that crashes repeatedly is always retried
 ## instead of leaving the pet inert after a single attempt.

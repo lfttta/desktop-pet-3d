@@ -1,0 +1,268 @@
+extends SceneTree
+## Island card contracts: geometry, the four regions, row data, the three
+## actions and the 15 s auto-collapse.
+##
+## Text measurement and the clock are injected, so the geometry assertions are
+## exact and the collapse can be driven without waiting.
+
+const Card = preload("res://scripts/ui/island_card.gd")
+
+var checks := 0
+var failures := 0
+
+
+func check(value: bool, label: String) -> void:
+	checks += 1
+	if not value:
+		failures += 1
+		push_error(label)
+
+
+func fake_measure(text: String, font_size: int) -> float:
+	return float(text.length()) * float(font_size) * 0.62
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	await _test_window_flags()
+	_test_card_rect()
+	_test_width_rules()
+	await _test_regions()
+	await _test_actions()
+	await _test_auto_collapse()
+	print("ISLAND_CARD_TESTS checks=", checks, " failures=", failures)
+	quit(0 if failures == 0 else 1)
+
+
+func _make_card(clock_value := 0) -> Object:
+	var card = Card.new()
+	card.measure_text = fake_measure
+	var box := [clock_value]
+	card.now_ms = func(): return box[0]
+	card.set_meta("clock_box", box)
+	root.add_child(card)
+	return card
+
+
+func _advance(card: Object, milliseconds: int) -> void:
+	var box: Array = card.get_meta("clock_box")
+	box[0] = int(box[0]) + milliseconds
+
+
+func _test_window_flags() -> void:
+	var card := _make_card()
+	await process_frame
+	check(card.borderless, "the card is borderless")
+	check(card.always_on_top, "the card stays on top")
+	check(card.transparent_bg, "the card has a transparent background")
+	check(card.unfocusable, "the card never takes keyboard focus")
+	check(card.title == "Pet3D 灵动岛卡片", "the card has its own title")
+	check(card.panel != null, "the card builds its panel")
+	check(not card.visible, "the card starts hidden")
+	card.free()
+
+
+# -- geometry -------------------------------------------------------------
+
+
+func _test_card_rect() -> void:
+	var work := Rect2i(0, 0, 1920, 1040)
+	var capsule := Rect2i(1600, 16, 240, 56)
+	var card := Vector2i(340, 200)
+	var rect := Card.card_rect_for(capsule, card, work)
+	check(rect.position.y == capsule.position.y + capsule.size.y + 6,
+		"the card sits just below the capsule, got %d" % rect.position.y)
+	check(rect.position.x == capsule.position.x + int(capsule.size.x / 2.0) - 170,
+		"the card is centred on the capsule")
+	check(rect.size == card, "the card keeps its size")
+
+	# A capsule near the bottom flips the card above it.
+	var low := Rect2i(1600, 1040 - 56 - 16, 240, 56)
+	var flipped := Card.card_rect_for(low, card, work)
+	check(flipped.position.y + flipped.size.y <= low.position.y,
+		"a capsule without room below gets the card above it")
+	check(flipped.position.y >= 0, "the flipped card stays on screen")
+
+	# A capsule at the right edge clamps the card inside the work area.
+	var edge := Rect2i(1920 - 240, 16, 240, 56)
+	var clamped := Card.card_rect_for(edge, card, work)
+	check(clamped.position.x + clamped.size.x <= 1920,
+		"the card never hangs off the right edge, got %d"
+		% (clamped.position.x + clamped.size.x))
+	check(clamped.position.x >= 0, "the card never hangs off the left edge")
+
+
+func _test_width_rules() -> void:
+	var card := _make_card()
+	# No rows: the minimum width, but never narrower than the capsule.
+	check(card.card_width([]) == Card.CARD_WIDTH, "an empty card is its minimum width")
+	card.capsule_width = 500
+	check(card.card_width([]) == 500, "a wide capsule widens the card")
+	card.capsule_width = 120
+
+	var rows := [
+		{"id": "cpu", "name": "CPU", "value": "12%", "value_sample": "888",
+			"detail": "百分比 · 本机采样 · 3 秒前",
+			"detail_sample": "百分比 · 本机采样 · 00 秒前"},
+		{"id": "network", "name": "网络", "value": "↓   1K ↑ 342K  23ms",
+			"value_sample": "↓1023M ↑1023M 999ms",
+			"detail": "速率 KB/s · 本机采样 · 5 秒前",
+			"detail_sample": "速率 KB/s · 本机采样 · 00 秒前"},
+	]
+	var width: int = card.card_width(rows)
+	check(width >= Card.CARD_WIDTH, "a card with rows is at least 340 wide")
+	check(width <= Card.CARD_WIDTH_MAX or width >= card.capsule_width,
+		"the card is clamped into its range, got %d" % width)
+
+	# A reading changing inside its sample cannot resize the card.
+	var changed := rows.duplicate(true)
+	changed[0]["value"] = "9%"
+	check(card.card_width(changed) == width,
+		"a reading change does not resize the card")
+
+	# The three columns plus the two gaps between them fill the content width.
+	var widths: Array = card.column_widths(rows)
+	check(int(widths[0]) <= Card.CARD_NAME_COL_MAX,
+		"the name column is capped, got %d" % widths[0])
+	var content: int = int(card.card_width(rows)) - Card.CARD_MARGIN_X * 2
+	check(int(widths[0]) + int(widths[1]) + int(widths[2]) + Card.CARD_COL_GAP * 2 == content,
+		"the columns and their gaps fill the content width exactly (%d vs %d)"
+		% [int(widths[0]) + int(widths[1]) + int(widths[2]) + Card.CARD_COL_GAP * 2, content])
+	card.free()
+
+
+# -- regions --------------------------------------------------------------
+
+
+func _test_regions() -> void:
+	var card := _make_card()
+	await process_frame
+	card.status = {
+		"sampled_at": 0.0,
+		"metrics": ["cpu", "mem", "network", "gpu", "fps"],
+		"segments": {
+			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
+				"label": "CPU", "reason": "", "sampled_at": 0.0},
+			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
+				"label": "内存", "reason": "", "sampled_at": 0.0},
+			"network": {"id": "network", "state": "ok", "text": "↓   1K ↑ 342K  23ms",
+				"max_text": "↓1023M ↑1023M 999ms", "label": "", "reason": "",
+				"sampled_at": 0.0},
+			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
+				"label": "GPU", "reason": "", "sampled_at": 0.0},
+			"fps": {"id": "fps", "state": "unsupported", "text": "--", "max_text": "9999+",
+				"label": "FPS", "reason": "隐私红线不允许读取前台程序", "sampled_at": 0.0},
+		},
+	}
+	card.primary_text = "09:05"
+	card.tier_text = "空闲 → 09:00"
+	card.pet_visible = true
+	card.status_word = "空闲"
+	card.last_message = ""
+	card.refresh()
+	check(card.panel.get_child_count() == 1, "the card builds one column")
+	var rows: Array = card.metric_rows()
+	check(rows.size() == 5, "the card lists every configured metric, got %d" % rows.size())
+	check(String(rows[0].get("name", "")) == "CPU", "the first row names its metric")
+	check(String(rows[2].get("name", "")) == "网络",
+		"the network row spells out the name the capsule only shows as arrows")
+	check(String(rows[2].get("detail", "")).contains("速率 KB/s"),
+		"the network row states its unit in full")
+	check(String(rows[2].get("detail", "")).contains("本机采样"),
+		"the row states where the number came from")
+	# The unsupported segment is the one place its reason appears.
+	check(String(rows[4].get("note", "")).contains("隐私"),
+		"an unsupported segment carries its reason, got %s" % rows[4].get("note"))
+	check(String(rows[4].get("value", "")) == "--",
+		"an unsupported segment shows the placeholder, not a number")
+
+	# The message region falls back to its placeholder.
+	check(card.last_message.is_empty(), "an empty message field is the default")
+
+	# Every visible region exists in the built tree.
+	var built: Node = card.panel.get_child(0)
+	check(built.get_child_count() >= 5,
+		"the card has overview, metrics, message and actions, got %d children"
+		% built.get_child_count())
+
+	# A status with no metrics still renders, saying so instead of crashing.
+	card.status = {"segments": {}}
+	card.refresh()
+	check(card.panel.get_child_count() == 1, "an empty status still builds the card")
+	check(card.metric_rows().size() == 4,
+		"with no metric list the card falls back to the default four")
+	card.free()
+
+
+# -- actions --------------------------------------------------------------
+
+
+func _test_actions() -> void:
+	var card := _make_card()
+	await process_frame
+	var actions: Array = []
+	card.action_requested.connect(func(action: String): actions.append(action))
+	card.status = {}
+	card.refresh()
+	card._on_action("toggle_pet")
+	check(actions.size() == 1 and actions[0] == "toggle_pet",
+		"the pet button announces its action, got %s" % [actions])
+	check(card.visible == false, "the card is not visible in this test")
+	card.visible = true
+	card._on_action("toggle_pet")
+	check(card.visible, "the pet toggle keeps the card open")
+	card._on_action("chat")
+	check(not card.visible, "the chat action closes the card")
+	card.visible = true
+	card._on_action("settings")
+	check(not card.visible, "the settings action closes the card")
+	# Two pet toggles (one per visibility state), one chat, one settings.
+	check(actions.size() == 4, "every action was announced, got %d" % actions.size())
+	check(actions[3] == "settings", "the last announced action is settings, got %s"
+		% actions[3])
+	card.free()
+
+
+# -- auto collapse --------------------------------------------------------
+
+
+func _test_auto_collapse() -> void:
+	var card := _make_card(1000)
+	await process_frame
+	card.capsule_width = 240
+	card.status = {}
+	card.refresh()
+	card.visible = true
+	card._arm_auto_collapse()
+	check(card.is_open(), "the card is open after arming")
+
+	# Just before the deadline it stays.
+	_advance(card, Card.AUTO_COLLAPSE_MS - 100)
+	card._process(0.016)
+	check(card.is_open(), "the card stays until the deadline")
+
+	# At the deadline it closes.
+	_advance(card, 200)
+	card._process(0.016)
+	check(not card.is_open(), "the card closes at its deadline")
+
+	# Hovering pauses the clock.
+	card.visible = true
+	card._arm_auto_collapse()
+	card._on_mouse_entered()
+	_advance(card, Card.AUTO_COLLAPSE_MS + 1000)
+	card._process(0.016)
+	check(card.is_open(), "hovering pauses the auto collapse")
+
+	# Leaving restarts a full interval.
+	card._on_mouse_exited()
+	_advance(card, Card.AUTO_COLLAPSE_MS - 100)
+	card._process(0.016)
+	check(card.is_open(), "leaving restarts the countdown, not inherits it")
+	_advance(card, 200)
+	card._process(0.016)
+	check(not card.is_open(), "the restarted countdown still closes it")
+	card.free()

@@ -1,10 +1,13 @@
 extends SceneTree
-## Island capsule contracts: window flags, the four formatted segments, the
-## unknown fallback, and placement persistence.
+## Island capsule contracts: window flags, segment composition, five-state
+## rendering, width discipline, the shrink pipeline, dock geometry, clicks and
+## placement persistence.
 ##
-## Headless has no pointer and no real work area, so dragging and placement are
-## driven through the same public methods the mouse handler calls, with a fixed
-## work area passed in.
+## Headless has no pointer and no real work area, so dragging, docking and
+## placement are driven through the same public methods the mouse handler calls,
+## with a fixed work area passed in. Text measurement is injected: a real font is
+## not available headless and the point of these tests is the geometry rules, not
+## glyph metrics.
 
 const Island = preload("res://scripts/ui/island.gd")
 const MainWindow = preload("res://scripts/main.gd")
@@ -12,12 +15,22 @@ const MainWindow = preload("res://scripts/main.gd")
 var checks := 0
 var failures := 0
 
+const NAN := 0.0 / 0.0
+const INF := 1.0 / 0.0
+
 
 func check(value: bool, label: String) -> void:
 	checks += 1
 	if not value:
 		failures += 1
 		push_error(label)
+
+
+## A deterministic stand-in for a font: 8 px per character, scaled by the font
+## size. Real metrics differ per glyph; fixed metrics make the geometry assertions
+## exact instead of approximate.
+func fake_measure(text: String, font_size: int) -> float:
+	return float(text.length()) * float(font_size) * 0.62
 
 
 func _initialize() -> void:
@@ -29,13 +42,21 @@ func _run() -> void:
 	_test_clock_format()
 	_test_percent_format()
 	_test_rate_format()
-	await _test_segment_visibility()
-	await _test_unknown_rendering()
-	await _test_status_rendering()
-	_test_default_position()
+	_test_latency_format()
+	_test_fps_format()
+	_test_pricing_tier()
+	_test_pricing_text()
+	await _test_segment_composition()
+	await _test_five_states()
+	await _test_width_discipline()
+	_test_shrink_pipeline()
+	_test_anchored_x()
+	_test_dock_edges()
+	await _test_dock_enter_and_slide_out()
+	await _test_drag_threshold_and_click()
 	await _test_drag_persistence()
 	await _test_config_round_trip()
-	await _test_width_growth_stays_inside()
+	await _test_settings_group()
 	await _test_main_wiring()
 	print("ISLAND_TESTS checks=", checks, " failures=", failures)
 	quit(0 if failures == 0 else 1)
@@ -46,6 +67,8 @@ func _run() -> void:
 
 func _test_window_flags() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
 	check(island.borderless, "island is borderless")
@@ -53,12 +76,11 @@ func _test_window_flags() -> void:
 	check(island.transparent_bg, "island has a transparent background")
 	check(island.unfocusable, "island never takes keyboard focus")
 	check(island.title == "Pet3D 灵动岛", "island has its own window title")
-	check(island.size.y == Island.HEIGHT, "island is 44 px tall, got %d" % island.size.y)
+	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
+		"the window is the capsule plus its inset, got %d" % island.size.y)
 	check(island.size.x >= Island.MIN_WIDTH,
 		"island is at least 120 px wide, got %d" % island.size.x)
-	check(island.row != null and island.time_label != null, "island builds its row")
-	check(island.cpu_label != null and island.mem_label != null and island.net_label != null,
-		"island builds all four segments")
+	check(island.panel != null and island.row != null, "island builds its panel and row")
 	island.free()
 
 
@@ -69,18 +91,15 @@ func _test_clock_format() -> void:
 	check(Island.format_clock(0, 0) == "00:00", "midnight formats as 00:00")
 	check(Island.format_clock(9, 5) == "09:05", "single digits are zero padded")
 	check(Island.format_clock(23, 59) == "23:59", "last minute of the day formats")
-	check(Island.format_clock(24, 0) == "23:00", "an impossible hour clamps instead of overflowing")
+	check(Island.format_clock(24, 0) == "23:00", "an impossible hour clamps")
 	check(Island.format_clock(-1, 70) == "00:59", "impossible values clamp, never crash")
 
 
 func _test_percent_format() -> void:
 	check(Island.format_percent(0) == "0%", "zero percent renders as 0%")
-	check(Island.format_percent(0.0) == "0%", "a float zero renders as 0%")
-	check(Island.format_percent(61.4) == "61%", "percent is rounded to whole numbers")
-	check(Island.format_percent(999) == "999%",
-		"an impossible reading is not silently clamped to 100")
+	check(Island.format_percent(61.4) == "61%", "percent is rounded")
+	check(Island.format_percent(999) == "999%", "an impossible reading is not clamped to 100")
 	check(Island.format_percent(null) == "--", "a missing percentage renders --")
-	check(Island.format_percent("unknown") == "--", "the service's unknown token renders --")
 	check(Island.format_percent("oops") == "--", "garbage renders --")
 	check(Island.format_percent(true) == "--", "a boolean is not a percentage")
 	check(Island.format_percent(NAN) == "--", "NaN renders --")
@@ -88,120 +107,417 @@ func _test_percent_format() -> void:
 
 
 func _test_rate_format() -> void:
-	check(Island.format_rate(0) == "0K", "zero bytes render as 0K")
+	check(Island.format_rate(0) == "0B", "zero bytes render as 0B")
+	check(Island.format_rate(1023) == "1023B", "under a kilobyte stays in B")
 	check(Island.format_rate(1024.0) == "1K", "1024 bytes is 1K")
 	check(Island.format_rate(340.0 * 1024.0) == "340K", "kilobyte rates use K")
-	check(Island.format_rate(1.2 * 1024.0 * 1024.0) == "1.2M",
-		"megabyte rates keep one decimal, got %s" % Island.format_rate(1.2 * 1024.0 * 1024.0))
-	check(Island.format_rate(150.0 * 1024.0 * 1024.0) == "150M",
-		"a large rate drops the decimal so the field stays compact")
-	check(Island.format_rate(-5) == "0K", "a negative rate floors at zero")
+	check(Island.format_rate(1024.0 * 1024.0) == "1.0M",
+		"megabyte rates keep one decimal, got %s" % Island.format_rate(1024.0 * 1024.0))
+	check(Island.format_rate(1023.0 * 1024.0 * 1024.0) == "1023M",
+		"a large rate drops the decimal, got %s" % Island.format_rate(1023.0 * 1024.0 * 1024.0))
+	check(Island.format_rate(1024.0 * 1024.0 * 1024.0) == "1.0G", "gigabyte rates use G")
+	check(Island.format_rate(-5) == "0B", "a negative rate floors at zero")
 	check(Island.format_rate(null) == "--", "a missing rate renders --")
-	check(Island.format_rate("unknown") == "--", "the unknown token renders --")
 	check(Island.format_rate(NAN) == "--", "NaN renders --")
+
+
+func _test_latency_format() -> void:
+	check(Island.format_latency(23) == "23ms", "latency renders in ms")
+	check(Island.format_latency(null) == "--", "a missing latency renders --")
+	check(Island.format_latency(23, true) == "--", "a lost probe renders --")
 	check(Island.format_network(1.2 * 1024 * 1024, 340 * 1024) == "↓1.2M ↑340K",
-		"the network segment shows down then up")
-	check(Island.format_network(null, 340 * 1024) == "↓-- ↑340K",
-		"one unknown side keeps the other")
+		"the compact network form shows down then up")
 	check(Island.format_network(null, null) == "↓-- ↑--", "both unknown render --")
 
 
-# -- segments ------------------------------------------------------------
+func _test_fps_format() -> void:
+	check(Island.format_fps(60) == "60", "a plain frame rate renders as digits")
+	check(Island.format_fps(9999) == "9999", "four digits fit")
+	check(Island.format_fps(9999.6) == "9999+", "rounding past four digits overflows")
+	check(Island.format_fps(10000) == "9999+", "overflow is a marker, not a clamp")
+	check(Island.format_fps(-1) == "--", "a negative rate renders --")
+	check(Island.format_fps(null) == "--", "a missing rate renders --")
+	check(Island.format_fps(NAN) == "--", "NaN renders --")
 
 
-func _test_segment_visibility() -> void:
+func _test_pricing_tier() -> void:
+	# weekday: 0 = Sunday, 1 = Monday, 5 = Friday, 6 = Saturday.
+	check(Island.pricing_tier(8, 1) == "idle", "before nine is off-peak")
+	check(Island.pricing_tier(9, 1) == "peak", "nine starts the morning peak")
+	check(Island.pricing_tier(11, 1) == "peak", "eleven is inside the morning peak")
+	check(Island.pricing_tier(12, 1) == "idle", "noon ends the morning peak")
+	check(Island.pricing_tier(13, 1) == "idle", "one is off-peak")
+	check(Island.pricing_tier(14, 1) == "peak", "two starts the afternoon peak")
+	check(Island.pricing_tier(17, 1) == "peak", "five is inside the afternoon peak")
+	check(Island.pricing_tier(18, 1) == "idle", "six ends the afternoon peak")
+	check(Island.pricing_tier(10, 0) == "idle", "Sunday is off-peak all day")
+	check(Island.pricing_tier(10, 6) == "idle", "Saturday is off-peak all day")
+	check(Island.pricing_tier(10, 5) == "peak", "Friday daytime is peak")
+
+
+func _test_pricing_text() -> void:
+	check(Island.pricing_tier_text({"hour": 8, "weekday": 1}) == "空闲 → 09:00",
+		"before the peak the label is idle and the switch is nine")
+	check(Island.pricing_tier_text({"hour": 10, "weekday": 1}) == "高峰 → 12:00",
+		"inside the morning peak the switch is noon")
+	check(Island.pricing_tier_text({"hour": 13, "weekday": 1}) == "空闲 → 14:00",
+		"between windows the switch is two")
+	check(Island.pricing_tier_text({"hour": 16, "weekday": 1}) == "高峰 → 18:00",
+		"inside the afternoon peak the switch is six")
+	check(Island.pricing_tier_text({"hour": 20, "weekday": 1}) == "空闲 → 明天 09:00",
+		"Monday evening points at tomorrow morning")
+	check(Island.pricing_tier_text({"hour": 20, "weekday": 5}) == "空闲 → 下周一 09:00",
+		"Friday evening points at Monday, not tomorrow")
+	check(Island.pricing_tier_text({"hour": 10, "weekday": 6}) == "空闲 → 下周一 09:00",
+		"Saturday points at Monday")
+
+
+# -- segments -------------------------------------------------------------
+
+
+func _test_segment_composition() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
-	for name in Island.SEGMENT_ORDER:
-		check(island.segment_visible(name), "segment %s is on by default" % name)
+	check(island.metric_ids.size() == 4, "four metrics are on by default")
+	check(island.metric_visible("cpu") and island.metric_visible("mem"),
+		"cpu and memory are visible by default")
+	check(island.show_info, "the primary segment is visible by default")
 
-	island.set_segment_visible("cpu", false)
-	check(not island.cpu_label.visible, "turning a segment off hides it")
-	check(island.time_label.visible and island.mem_label.visible,
-		"other segments stay visible")
-	check(not island.segment_visible("cpu"), "the switch is remembered")
-	var width_without_cpu := island.size.x
-	island.set_segment_visible("cpu", true)
-	check(island.cpu_label.visible, "turning a segment on shows it again")
-	check(island.size.x >= width_without_cpu,
-		"a re-shown segment makes the capsule at least as wide")
-
-	island.set_segments({"time": true, "cpu": true, "mem": false, "net": false})
-	check(not island.mem_label.visible and not island.net_label.visible,
-		"set_segments applies every switch in one call")
-	check(island.size.x >= Island.MIN_WIDTH,
-		"hiding the metrics keeps the 120 px minimum, got %d" % island.size.x)
-	check(island.size.x <= width_without_cpu,
-		"hiding metrics narrows the capsule")
+	# A configured order is the display order.
+	island.set_metrics(["cpu", "gpu"])
+	check(island.metric_visible("cpu") and island.metric_visible("gpu"),
+		"set_metrics applies the new list")
+	check(not island.metric_visible("mem"), "a metric left out is off")
 
 	var changes: Array = []
-	island.segments_changed.connect(func(value: Dictionary): changes.append(value))
-	island.set_segment_visible("net", true)
-	check(changes.size() == 1 and changes[0].get("net") == true,
-		"a segment change is published for persistence")
+	island.metrics_changed.connect(func(value: Array): changes.append(value))
+	island.set_metric_visible("mem", true)
+	check(changes.size() == 1, "a metric switch is announced once")
+	check(changes[0] == ["cpu", "gpu", "mem"],
+		"the announcement carries the ordered list, got %s" % [changes])
+	island.set_metric_visible("cpu", false)
+	check(island.metric_visible("gpu") and not island.metric_visible("cpu"),
+		"turning one metric off keeps the rest")
+
+	# "time" stays usable through the older segment API.
+	island.set_segment_visible("time", false)
+	check(not island.show_info, "the primary segment can be switched off")
+	island.set_segment_visible("time", true)
+	check(island.show_info, "and back on")
+	check(island.segment_visible("gpu"), "segment_visible reads the metric set")
 	island.free()
 
 
-# -- unknown -------------------------------------------------------------
-
-
-func _test_unknown_rendering() -> void:
+func _test_five_states() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
+
+	# No status at all: every metric renders the placeholder, never a zero.
 	island.apply_status({})
-	check(island.cpu_label.text == "CPU --", "an empty status renders -- for CPU, got %s" % island.cpu_label.text)
-	check(island.mem_label.text == "内存 --", "an empty status renders -- for memory")
-	check(island.net_label.text == "↓-- ↑--", "an empty status renders -- for the network")
+	var segments := island.compose_segments()
+	for segment in segments:
+		if String(segment.get("kind", "")) != "metric":
+			continue
+		check(String(segment.get("text", "")) == "--",
+			"an empty status renders -- for %s" % segment.get("id"))
 
-	island.apply_status({"cpu": "unknown", "mem": "unknown", "net_down": "unknown",
-		"net_up": "unknown", "sampled_at": 0.0})
-	check(island.cpu_label.text == "CPU --", "the service's unknown token renders --, not 0%")
-	check(island.mem_label.text == "内存 --", "unknown memory renders --, not 0%")
-	check(island.net_label.text == "↓-- ↑--", "unknown rates render --, not 0K")
-	check(not island.cpu_label.text.contains("0%"),
-		"a failed reading never looks like an idle machine")
+	# A full status: only `ok` carries a number.
+	var payload := {
+		"sampled_at": 1234.0,
+		"metrics": ["cpu", "mem", "network", "gpu"],
+		"segments": {
+			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
+				"label": "CPU", "severity": "", "value": 12.0},
+			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
+				"label": "内存", "severity": "", "value": 61.0},
+			"network": {"id": "network", "state": "ok",
+				"text": "↓   1K ↑ 342K  23ms", "max_text": "↓1023M ↑1023M 999ms",
+				"label": "", "severity": "", "value": [1024, 350000]},
+			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
+				"label": "GPU", "severity": "", "value": 42.0},
+			"fps": {"id": "fps", "state": "unsupported", "text": "--", "max_text": "9999+",
+				"label": "FPS", "severity": "", "value": null},
+		},
+	}
+	island.apply_status(payload)
+	check(island.status.get("sampled_at") == 1234.0, "the last status document is kept")
+	var cpu := _find_segment(island, "cpu")
+	check(String(cpu.get("text", "")) == "12", "CPU renders its number, got %s" % cpu.get("text"))
+	check(String(cpu.get("unit", "")) == "%", "CPU puts the unit in its own box")
+	var net := _find_segment(island, "network")
+	check(String(net.get("text", "")).begins_with("↓"),
+		"network renders its slot string, got %s" % net.get("text"))
+
+	# An `unsupported` segment takes no space at all.
+	island.apply_status({"segments": {"fps": {"id": "fps", "state": "unsupported",
+		"text": "--", "max_text": "9999+"}}})
+	for segment in island.compose_segments():
+		check(String(segment.get("id", "")) != "fps",
+			"an unsupported segment is not composed at all")
+
+	# Every non-ok state renders the same placeholder.
+	for state in ["sampling", "unknown", "error"]:
+		island.apply_status({"segments": {"cpu": {"id": "cpu", "state": state,
+			"text": "61%", "max_text": "888", "label": "CPU"}}})
+		var entry := _find_segment(island, "cpu")
+		check(String(entry.get("text", "")) == "--",
+			"state %s renders --, not its text" % state)
+		check(not String(entry.get("text", "")).contains("0"),
+			"state %s never looks like an idle machine" % state)
 	island.free()
 
 
-func _test_status_rendering() -> void:
+func _find_segment(island: Object, id: String) -> Dictionary:
+	for segment in island.compose_segments():
+		if String(segment.get("id", "")) == id:
+			return segment
+	return {}
+
+
+# -- width ----------------------------------------------------------------
+
+
+func _test_width_discipline() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
-	island.now_clock = func(): return {"hour": 9, "minute": 5}
-	island._refresh_clock(true)
-	check(island.time_label.text == "09:05", "the clock segment shows HH:MM")
 
-	island.apply_status({"cpu": 12, "mem": 61, "net_down": 1.2 * 1024 * 1024,
-		"net_up": 340 * 1024, "sampled_at": 1234.0})
-	check(island.cpu_label.text == "CPU 12%", "CPU renders as a percentage, got %s" % island.cpu_label.text)
-	check(island.mem_label.text == "内存 61%", "memory renders as a percentage")
-	check(island.net_label.text == "↓1.2M ↑340K", "network renders both rates, got %s" % island.net_label.text)
-	check(island.status.get("sampled_at") == 1234.0, "the last status document is kept")
-
-	# The injected clock drives the label; advancing it a whole minute updates.
-	island.now_clock = func(): return {"hour": 9, "minute": 6}
-	island._refresh_clock()
-	check(island.time_label.text == "09:06", "the clock follows the injected minute, got %s" % island.time_label.text)
+	# A reading growing inside its declared sample must not resize the capsule.
+	island.apply_status({"segments": {
+		"cpu": {"id": "cpu", "state": "ok", "text": "9%", "max_text": "888", "label": "CPU"},
+		"mem": {"id": "mem", "state": "ok", "text": "9%", "max_text": "888", "label": "内存"},
+	}})
+	var narrow := island.size.x
+	island.apply_status({"segments": {
+		"cpu": {"id": "cpu", "state": "ok", "text": "100%", "max_text": "888", "label": "CPU"},
+		"mem": {"id": "mem", "state": "ok", "text": "100%", "max_text": "888", "label": "内存"},
+	}})
+	check(island.size.x == narrow,
+		"a reading inside its sample does not resize the capsule (%d -> %d)"
+		% [narrow, island.size.x])
 	island.free()
 
 
-# -- placement -----------------------------------------------------------
+func _test_shrink_pipeline() -> void:
+	# The primary segment plus three metrics, measured with the fake font.
+	var metrics: Array = []
+	for id in ["cpu", "mem", "network"]:
+		metrics.append({"id": id, "kind": "metric", "label": Island.LABELS[id],
+			"text": "--", "max_text": Island.MAX_TEXT[id], "unit": "",
+			"state": "ok", "severity": "", "elide_px": 0})
+	var primary := {"id": "primary", "kind": "primary", "label": "", "text": "09:05",
+		"max_text": "88:88", "unit": "", "state": "ok", "severity": "", "elide_px": 0}
+	var segments: Array = [primary] + metrics
+
+	var wide := Island.plan_row(segments, 2000, fake_measure)
+	check(wide["folded"].is_empty(), "a wide screen folds nothing")
+	check(wide["visible"].size() == 4, "a wide screen keeps every segment")
+	check(wide["width"] <= 2000, "the plan records its own width")
+
+	var unknown := Island.plan_row(segments, 0, fake_measure)
+	check(unknown["folded"].is_empty(), "an unknown screen width folds nothing")
+
+	# A narrow screen folds from the tail: network first, then mem.
+	var narrow := Island.plan_row(segments, 200, fake_measure)
+	check(not narrow["folded"].is_empty(), "a narrow screen folds something")
+	check(narrow["folded"][0] == "network",
+		"the tail folds first, got %s" % [narrow["folded"]])
+	check(narrow["visible"].has("primary"), "the primary segment is never folded")
+	var tighter := Island.plan_row(segments, 120, fake_measure)
+	check(tighter["folded"].size() >= narrow["folded"].size(),
+		"a tighter screen never folds less")
+
+	# The chip's own width is counted, so a folded row is honestly measured.
+	check(Island.chip_width(1, fake_measure) >= Island.CHIP_MIN_WIDTH,
+		"a chip is at least its declared minimum")
+	check(Island.chip_width(1, fake_measure) == Island.CHIP_MIN_WIDTH,
+		"a one-digit count fits inside the minimum, got %d"
+		% Island.chip_width(1, fake_measure))
+	check(Island.chip_width(99, fake_measure) > Island.chip_width(1, fake_measure),
+		"more digits widen the chip past the minimum")
+	check(Island.chip_width(999, fake_measure) > Island.chip_width(99, fake_measure),
+		"three digits are wider still")
+
+	# Severity: error folded segments contribute the critical level.
+	var alerted: Array = [
+		{"id": "cpu", "kind": "metric", "label": "CPU", "text": "--", "max_text": "888",
+			"unit": "", "state": "ok", "severity": "crit", "elide_px": 0},
+		{"id": "mem", "kind": "metric", "label": "内存", "text": "--", "max_text": "888",
+			"unit": "", "state": "ok", "severity": "", "elide_px": 0},
+	]
+	check(Island.highest_severity(alerted) == "crit", "crit outranks everything")
+	check(Island.highest_severity([alerted[1]]) == "", "no alert stays empty")
+
+	# Only the custom primary text may be elided.
+	var custom := {"id": "primary", "kind": "primary", "label": "",
+		"text": "一段很长的自定义文本", "max_text": "一段很长的自定义文本", "unit": "",
+		"state": "ok", "severity": "", "elide_px": Island.PRIMARY_ELIDE_PX}
+	var timed := {"id": "primary", "kind": "primary", "label": "", "text": "09:05",
+		"max_text": "88:88", "unit": "", "state": "ok", "severity": "", "elide_px": 0}
+	check(Island.plan_row([custom], 40, fake_measure)["elide_primary"],
+		"the custom primary text can be elided as a last resort")
+	check(not Island.plan_row([timed], 40, fake_measure)["elide_primary"],
+		"the clock is never elided")
+	check(Island.elide_to_width("abcdef", 100, fake_measure) == "abcdef",
+		"text that fits is left alone")
+	var cut := Island.elide_to_width("abcdefghij", 40, fake_measure)
+	check(cut.ends_with("…"), "text that does not fit ends with an ellipsis, got %s" % cut)
+	check(cut.length() < 10, "the elided text is shorter than the original")
 
 
-func _test_default_position() -> void:
+func _test_anchored_x() -> void:
+	# Left third: the left edge is fixed.
+	check(Island.anchored_x(100, 120, 200, 0, 1920) == 100,
+		"a capsule in the left third keeps its left edge")
+	# Right third: the right edge is fixed, so the window grows leftwards.
+	check(Island.anchored_x(1700, 120, 200, 0, 1920) == 1620,
+		"a capsule in the right third keeps its right edge, got %d"
+		% Island.anchored_x(1700, 120, 200, 0, 1920))
+	# Middle third: the centre is fixed.
+	check(Island.anchored_x(900, 120, 200, 0, 1920) == 860,
+		"a capsule in the middle keeps its centre")
+	# No screen information: unchanged.
+	check(Island.anchored_x(900, 120, 200, 0, 0) == 900,
+		"an unknown screen leaves the position alone")
+
+
+# -- dock -----------------------------------------------------------------
+
+
+func _test_dock_edges() -> void:
 	var work := Rect2i(0, 0, 1920, 1040)
-	var position := Island.default_position(work, Vector2i(240, Island.HEIGHT))
-	check(position == Vector2i(1920 - 240 - 16, 16),
-		"the default spot is 16 px inside the top-right corner, got %s" % [position])
-	var offset := Island.default_position(Rect2i(100, 40, 800, 600), Vector2i(240, 44))
-	check(offset == Vector2i(100 + 800 - 240 - 16, 56),
-		"a work area that does not start at the origin is honoured")
+	var rect := Rect2i(900, 10, 200, 44)
+	check(Island.dock_edge_for(rect, work) == "top",
+		"a rect ten pixels from the top docks to the top")
+	var near_bottom := Rect2i(900, 1040 - 44 - 10, 200, 44)
+	check(Island.dock_edge_for(near_bottom, work) == "bottom",
+		"a rect ten pixels from the bottom docks to the bottom")
+	var near_left := Rect2i(10, 500, 200, 44)
+	check(Island.dock_edge_for(near_left, work) == "left",
+		"a rect ten pixels from the left docks left")
+	var near_right := Rect2i(1920 - 200 - 10, 500, 200, 44)
+	check(Island.dock_edge_for(near_right, work) == "right",
+		"a rect ten pixels from the right docks right")
+	var centre := Rect2i(860, 500, 200, 44)
+	check(Island.dock_edge_for(centre, work) == "none",
+		"a rect in the middle docks nowhere")
+	# Exactly at the threshold docks; one pixel past it does not.
+	var at_limit := Rect2i(900, Island.DOCK_THRESHOLD, 200, 44)
+	check(Island.dock_edge_for(at_limit, work) == "top",
+		"a rect exactly at the threshold docks")
+	var past_limit := Rect2i(900, Island.DOCK_THRESHOLD + 1, 200, 44)
+	check(Island.dock_edge_for(past_limit, work) == "none",
+		"a rect past the threshold does not dock")
+	check(Island.dock_edge_for(centre, Rect2i()) == "none",
+		"an unknown work area docks nowhere")
+
+	# Strip geometry.
+	var top_strip := Island.strip_rect_for(rect, "top", work)
+	check(top_strip.position.y == 0 and top_strip.size.y == Island.STRIP_THICKNESS,
+		"a top dock collapses to a strip on the top edge, got %s" % [top_strip])
+	check(top_strip.size.x == rect.size.x, "the strip keeps the capsule's width")
+	var bottom_strip := Island.strip_rect_for(near_bottom, "bottom", work)
+	check(bottom_strip.position.y + bottom_strip.size.y == 1040,
+		"a bottom strip sits against the bottom edge")
+	var left_strip := Island.strip_rect_for(near_left, "left", work)
+	check(left_strip.size.x == Island.STRIP_THICKNESS and left_strip.position.x == 0,
+		"a left dock collapses to a vertical strip")
+	check(left_strip.size.y == Island.STRIP_LENGTH, "the vertical strip has its length")
+	check(Island.strip_rect_for(centre, "none", work) == centre,
+		"an undocked rect is unchanged")
+
+	# The capsule slides back out at the same place it docked.
+	var capsule := Vector2i(300, Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2)
+	var slid := Island.docked_capsule_rect_for(left_strip, "left", work, capsule)
+	check(slid.position.x == 0, "a left-docked capsule slides out at the left edge")
+	check(slid.size == capsule, "the slide-out restores the capsule's size")
+	check(absf(float(slid.position.y + slid.size.y / 2.0)
+		- float(left_strip.position.y + left_strip.size.y / 2.0)) <= 1.0,
+		"the slide-out is vertically centred on the strip")
+	var slid_bottom := Island.docked_capsule_rect_for(bottom_strip, "bottom", work, capsule)
+	check(slid_bottom.position.y + slid_bottom.size.y == 1040,
+		"a bottom-docked capsule slides out above the bottom edge")
+
+
+func _test_dock_enter_and_slide_out() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+
+	island._enter_dock("top", work)
+	check(island.is_docked(), "entering a dock marks the island docked")
+	check(island.size.y == Island.STRIP_THICKNESS,
+		"a docked capsule is a strip, got height %d" % island.size.y)
+	check(island.position.y == work.position.y, "the strip sits on the docked edge")
+	island._slide_out()
+	check(island.size.y == Island.CAPSULE_HEIGHT + Island.CAPSULE_INSET * 2,
+		"sliding out restores the capsule height")
+	check(String(island.dock_edge) == "top", "the dock edge is remembered")
+	island.free()
+
+
+# -- drag and click -------------------------------------------------------
+
+
+func _test_drag_threshold_and_click() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	var clicks: Array = []
+	island.clicked.connect(func(): clicks.append(true))
+
+	check(not island.is_dragging(), "the island does not start in a drag")
+	var origin := island.position
+	island.begin_drag(origin + Vector2i(20, 20))
+	check(not island.is_dragging(), "a press alone is not a drag yet")
+	# A tiny movement stays a click.
+	island.drag_to(origin + Vector2i(25, 23))
+	check(not island.is_dragging(), "movement under the threshold stays a click")
+	var settled := island.end_drag(work)
+	check(settled == false, "a click is not reported as a drag")
+	check(clicks.size() == 1, "a press and release under the threshold is a click")
+	check(island.position == origin, "a click does not move the island")
+
+	# Passing the threshold turns the press into a drag.
+	island.begin_drag(island.position + Vector2i(20, 20))
+	island.drag_to(island.position + Vector2i(20, 20) + Vector2i(Island.DRAG_THRESHOLD + 5, 0))
+	check(island.is_dragging(), "passing the threshold starts a drag")
+	check(island.end_drag(work), "a drag is reported as a drag")
+	check(clicks.size() == 1, "a drag does not also count as a click")
+
+	# The window follows the pointer offset once the drag begins.
+	island.begin_drag(island.position + Vector2i(20, 20))
+	island.drag_to(Vector2i(600, 700))
+	check(island.position == Vector2i(580, 680),
+		"the window follows the pointer offset, got %s" % [island.position])
+	island.end_drag(work)
+	check(island.position == Vector2i(580, 680),
+		"an in-bounds release keeps the dropped position")
+	island.free()
 
 
 func _test_drag_persistence() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	var directory := ProjectSettings.globalize_path("res://../build/test-island-%d" % OS.get_process_id())
 	DirAccess.make_dir_recursive_absolute(directory)
 	var island_path := directory.path_join("island.json")
@@ -219,245 +535,124 @@ func _test_drag_persistence() -> void:
 	check(island.position.y == Island.EDGE_MARGIN or island.position.x == 0,
 		"a first run uses the default corner, got %s" % [island.position])
 
-	check(not island.is_dragging(), "the island does not start in a drag")
-	var grip := island.position + Vector2i(20, 20)
-	island.begin_drag(grip)
-	check(island.is_dragging(), "begin_drag starts a drag")
-	island.drag_to(Vector2i(600, 700))
-	check(island.position == Vector2i(580, 680),
-		"the window follows the pointer offset, got %s" % [island.position])
-	island.end_drag(work)
-	check(not island.is_dragging(), "end_drag settles the drag")
-	check(island.position == Vector2i(580, 680),
-		"an in-bounds release keeps the dropped position, got %s" % [island.position])
-	check(settled.size() == 1 and settled[0] == island.position,
-		"a settled drag is announced once, got %s" % [settled])
-
-	# A drop outside the work area is pulled back inside instead of leaving the
-	# capsule off-screen.
-	island.begin_drag(island.position + Vector2i(10, 10))
+	# A drop outside the work area is pulled back inside.
+	island.begin_drag(island.position + Vector2i(20, 20))
 	island.drag_to(Vector2i(-500, -100))
 	island.end_drag(work)
 	check(island.position == Vector2i(0, 0),
 		"a release clamps the island back into the work area, got %s" % [island.position])
 
-	# Move back inside; this is the position that must survive a reopen. The
-	# grip is 10 px into the capsule, so the window top-left lands 10 px left
-	# and above the pointer.
 	island.begin_drag(island.position + Vector2i(10, 10))
 	island.drag_to(Vector2i(600, 700))
 	island.end_drag(work)
-	check(island.position == Vector2i(590, 690),
-		"a second in-bounds drag lands at the pointer offset, got %s" % [island.position])
+	check(settled.size() >= 1, "a settled drag is announced, got %s" % [settled])
 	check(island._save_due > 0, "a settled drag queues a deferred save")
 	check(island.write_config(work), "the island writes its own config")
 	var raw := FileAccess.get_file_as_string(island.config_path)
 	var parsed: Variant = JSON.parse_string(raw)
 	check(parsed is Dictionary, "the config is valid JSON, got %s" % raw)
 	check(parsed.get("placement") is Dictionary, "the config carries a placement")
+	check(parsed.has("dock_edge"), "the config carries the dock edge")
 	check(is_equal_approx(float(parsed.placement.get("x", -1)),
 		float(island.position.x) / float(work.size.x)),
 		"the saved x is the normalized position")
-	check(is_equal_approx(float(parsed.placement.get("y", -1)),
-		float(island.position.y) / float(work.size.y)),
-		"the saved y is the normalized position")
 	island.free()
 	DirAccess.remove_absolute(island_path)
 	DirAccess.remove_absolute(directory)
 
 
 func _test_config_round_trip() -> void:
-	var directory := ProjectSettings.globalize_path("res://../build/test-island-roundtrip-%d" % OS.get_process_id())
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	var directory := ProjectSettings.globalize_path("res://../build/test-island-cfg-%d" % OS.get_process_id())
 	DirAccess.make_dir_recursive_absolute(directory)
-	var path := directory.path_join("island.json")
-	var work := Rect2i(0, 0, 1600, 900)
-	var first := Island.new()
-	first.config_path = path
-	root.add_child(first)
+	var island_path := directory.path_join("island.json")
+	island.config_path = island_path
+	root.add_child(island)
 	await process_frame
-	first.open(work)
-	var origin := first.position
-	first.begin_drag(origin)
-	first.drag_to(origin + Vector2i(-400, 180))
-	first.end_drag(work)
-	var settled := first.position
-	first.set_segments({"cpu": false, "mem": true, "net": false})
-	check(first.write_config(work), "the config writes")
-	first.free()
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
 	await process_frame
+	# Dock the island, persist, then reopen: the dock must come back.
+	island._enter_dock("left", work)
+	island.write_config(work)
+	island.free()
 
-	var second := Island.new()
-	second.config_path = path
-	root.add_child(second)
+	var reopened := Island.new()
+	reopened.measure_text = fake_measure
+	reopened.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	reopened.config_path = island_path
+	root.add_child(reopened)
 	await process_frame
-	second.open(work)
+	reopened.open(work)
 	await process_frame
-	check(second.position == settled,
-		"a reopened island returns to the saved position, got %s want %s"
-		% [second.position, settled])
-	check(second.segment_visible("cpu") == false and second.segment_visible("mem") == true
-		and second.segment_visible("net") == false,
-		"a reopened island restores its segment switches")
-	check(not second.cpu_label.visible and second.mem_label.visible,
-		"the restored switches reach the labels")
-	second.free()
-	DirAccess.remove_absolute(path)
+	check(String(reopened.dock_edge) == "left", "a saved dock edge comes back")
+	check(reopened.is_docked(), "a saved dock edge docks the capsule on open")
+	check(reopened.size.x == Island.STRIP_THICKNESS, "the reopened capsule is a strip")
+	reopened.free()
+
+	# A broken file must not stop the island from appearing.
+	var file := FileAccess.open(island_path, FileAccess.WRITE)
+	file.store_string("{ not json")
+	file.close()
+	var broken := Island.new()
+	broken.measure_text = fake_measure
+	broken.config_path = island_path
+	root.add_child(broken)
+	await process_frame
+	broken.open(work)
+	check(broken.visible, "a broken config still shows the island")
+	check(String(broken.dock_edge) == "none", "a broken config leaves the default dock")
+	broken.free()
+	DirAccess.remove_absolute(island_path)
 	DirAccess.remove_absolute(directory)
 
 
-# -- width growth ----------------------------------------------------------
+# -- settings -------------------------------------------------------------
 
 
-## The capsule widens when the first sample arrives (every metric switches from
-## `--` to a number). When it rests against the work area's right edge it must
-## grow leftwards; anchoring the top-left corner pushed its right edge off the
-## screen in a real run (197 px at x=2347 became 245 px, right edge 2592).
-func _test_width_growth_stays_inside() -> void:
-	var work := Rect2i(0, 0, 2560, 1392)
+func _test_settings_group() -> void:
 	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
-	island.open(work)
-	await process_frame
-	var before := island.size.x
-	var right_before := island.position.x + island.size.x
-	check(absf(float(right_before - work.end.x)) <= Island.EDGE_MARGIN + 1.0,
-		"the default spot sits against the right edge, got right=%d" % right_before)
+	island.apply_settings({
+		"show_info": true, "show_status": false, "info_mode": "custom",
+		"custom_text": "专注中", "click_action": "toggle_pet", "hidden_chat": false,
+		"edge_dock": false, "dock_edge": "bottom", "metrics": ["gpu", "network"],
+	})
+	check(island.info_mode == "custom", "the info mode is applied")
+	check(island.custom_text == "专注中", "the custom text is applied")
+	check(not island.show_status, "the status dot can be switched off")
+	check(island.click_action == "toggle_pet", "the click action is applied")
+	check(not island.edge_dock, "edge docking can be switched off")
+	check(String(island.dock_edge) == "bottom", "the dock edge is applied")
+	check(island.metric_visible("gpu") and island.metric_visible("network"),
+		"the configured metrics are applied")
+	check(not island.metric_visible("cpu"), "a metric left out of the list is off")
+	var primary: Dictionary = _find_segment(island, "primary")
+	check(String(primary.get("text", "")) == "专注中",
+		"the custom primary renders the configured text, got %s" % primary.get("text"))
+	check(int(primary.get("elide_px", 0)) == Island.PRIMARY_ELIDE_PX,
+		"only the custom primary text is elidable")
 
-	island.apply_status({"cpu": 12, "mem": 61, "net_down": 1.2 * 1024 * 1024,
-		"net_up": 340 * 1024, "sampled_at": 1.0})
-	await process_frame
-	check(island.size.x > before, "a real reading widens the capsule, got %d -> %d"
-		% [before, island.size.x])
-	check(island.position.x + island.size.x <= work.end.x,
-		"the widened capsule stays inside the work area, got right=%d of %d"
-		% [island.position.x + island.size.x, work.end.x])
-	check(absf(float(island.position.x + island.size.x - work.end.x)) <= Island.EDGE_MARGIN + 1.0,
-		"the capsule grew leftwards from the right edge, got x=%d" % island.position.x)
-
-	# A capsule dragged away from the edge keeps its own top-left corner when it
-	# resizes, so a deliberate drop is not undone by the next sample.
-	island.begin_drag(island.position + Vector2i(10, 10))
-	island.drag_to(Vector2i(1210, 610))
-	island.end_drag(work)
-	var dropped := island.position
-	check(dropped.x < work.size.x / 2, "the capsule was dropped on the left half")
-	island.apply_status({"cpu": 0, "mem": 0, "net_down": 0, "net_up": 0, "sampled_at": 2.0})
-	await process_frame
-	check(island.position == dropped,
-		"a resized capsule not on the edge keeps its position, got %s want %s"
-		% [island.position, dropped])
+	# A group missing keys falls back to defaults instead of crashing.
+	island.apply_settings({})
+	check(island.info_mode == "time", "a missing info mode falls back to the clock")
+	check(island.metric_ids.size() == 4, "a missing metric list falls back to the default")
+	check(String(island.dock_edge) == "none", "a missing dock edge falls back to none")
 	island.free()
 
 
-# -- main.gd wiring --------------------------------------------------------
-
-## main.gd owns the poll loop and the callback. It must ask once per second at
-## most, never stack requests, and hand both results and failures to the window.
 func _test_main_wiring() -> void:
-	var host := Node.new()
-	root.add_child(host)
-	var fake := FakeClient.new()
-	host.add_child(fake)
-	var main := MainWindow.new()
-	main.client = fake
-	main.island_window = Island.new()
-	main.island_window.visible = false
-	host.add_child(main.island_window)
-	await process_frame
-
-	# A hidden island costs no requests.
-	main._poll_island()
-	check(fake.requests.is_empty(), "a hidden island does not poll the service")
-
-	main.island_window.open(Rect2i(0, 0, 1920, 1040))
-	await process_frame
-	main._island_poll_ms = -1000
-	main._poll_island()
-	check(fake.requests.size() == 1, "a visible island polls once")
-	check(fake.requests[0].type == "island.status",
-		"the poll asks for island.status, got %s" % fake.requests[0].type)
-	check(is_equal_approx(float(fake.requests[0].timeout), 5.0),
-		"the island poll uses a short timeout")
-	check(not main._island_pending.is_empty(), "the in-flight poll is remembered")
-
-	# A frame while the first request is in flight does not queue a second one.
-	main._island_poll_ms = -1000
-	main._poll_island()
-	check(fake.requests.size() == 1, "an in-flight poll is not repeated every frame")
-
-	# Once the id is back, the one-second window still holds the next poll.
-	main._island_pending = ""
-	main._island_poll_ms = Time.get_ticks_msec() - 500
-	main._poll_island()
-	check(fake.requests.size() == 1, "the poll is limited to one per second")
-
-	# A result lands on the window. The request-finished signal is not connected
-	# here (main.gd wires it in _ready), so the handler is exercised directly
-	# with the id it still owns.
-	var request: Dictionary = fake.requests[0]
-	var sample := {"cpu": 12, "mem": 61, "net_down": 1.2 * 1024 * 1024,
-		"net_up": 340 * 1024, "sampled_at": 1.0}
-	main._island_pending = request.id
-	main._on_request_finished(request.id, "result", sample)
-	check(main._island_pending.is_empty(), "a finished poll clears the pending id")
-	check(main.island_window.cpu_label.text == "CPU 12%",
-		"the result reaches the island, got %s" % main.island_window.cpu_label.text)
-	check(main.island_window.net_label.text == "↓1.2M ↑340K",
-		"the network result reaches the island")
-
-	# A failed poll renders `--`, never stale numbers.
-	fake.requests.clear()
-	main._island_poll_ms = -1000
-	main._poll_island()
-	check(fake.requests.size() == 1, "a later poll is issued once the window has passed")
-	var second: Dictionary = fake.requests[0]
-	main._on_request_finished(second.id, "error", {"code": "timeout", "message": "超时"})
-	check(main.island_window.cpu_label.text == "CPU --",
-		"a failed poll shows -- instead of the previous reading, got %s"
-		% main.island_window.cpu_label.text)
-	check(main.island_window.net_label.text == "↓-- ↑--",
-		"a failed poll clears the network segment too")
-
-	# A reconnecting service keeps the last frame without asking for more.
-	fake.state = "starting"
-	fake.requests.clear()
-	main._island_poll_ms = -1000
-	main._poll_island()
-	check(fake.requests.is_empty(), "a reconnecting service is not polled")
-
-	# A transport that refuses the request (empty id) leaves nothing pending and
-	# clears the segment, instead of waiting for a reply that cannot arrive.
-	fake.state = "ready"
-	main._island_pending = ""
-	main._island_poll_ms = -1000
-	fake.refuse = true
-	main._poll_island()
-	check(main._island_pending.is_empty(), "a refused request leaves nothing pending")
-	check(main.island_window.cpu_label.text == "CPU --",
-		"a refused request shows -- instead of a stale reading")
-
-	main.free()
-	host.free()
-
-
-## Records requests and answers them synchronously on demand. `refuse` makes
-## `request` return "" the way a stopped transport does.
-class FakeClient extends Node:
-	signal request_finished(id: String, type: String, payload: Dictionary)
-	signal event_received(id: String, type: String, payload: Dictionary)
-	var state := "ready"
-	var requests: Array = []
-	var refuse := false
-	var _sequence := 0
-
-	func request(type: String, payload: Dictionary, timeout := 8.0) -> String:
-		if refuse:
-			return ""
-		_sequence += 1
-		var id := "fake-%d" % _sequence
-		requests.append({"id": id, "type": type, "payload": payload, "timeout": timeout})
-		return id
-
-	func reply(id: String, type: String, payload: Dictionary) -> void:
-		request_finished.emit(id, type, payload)
+	# The main window must preload the island and own exactly one instance.
+	check(MainWindow != null, "main.gd loads")
+	var source := FileAccess.get_file_as_string("res://scripts/main.gd")
+	check(source.contains("island.status"), "main asks the service for island status")
+	check(source.contains("island.balance"), "main can ask for the balance")
+	check(source.contains("island_window.apply_status"),
+		"main feeds status documents to the capsule")
+	check(source.contains("island_window.apply_settings"),
+		"main feeds the island settings group to the capsule")

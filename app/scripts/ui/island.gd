@@ -1,60 +1,183 @@
 extends Window
-## Top-of-desktop capsule that shows the local clock and machine load.
+## Top-of-desktop capsule that shows the clock and machine load.
 ##
 ## It is a native subwindow like `reply_bar.gd`, with one deliberate difference:
 ## `unfocusable` is on. The island is ambient information, so it must never take
 ## the keyboard away from whatever the user is typing into. Windows then leaves
 ## the pet's `no_focus` style alone while the capsule still receives mouse
-## presses, which is all a drag needs.
+## presses, which is all a drag or a click needs.
 ##
-## Only system counters reach this window: CPU, memory and network throughput.
-## Window titles, process names, screen contents and input are never read.
+## Only machine counters reach this window: CPU, memory, network throughput and
+## GPU engine utilisation, plus the provider's own balance endpoint when the user
+## asks for it. Window titles, process names, screen contents and input are never
+## read.
+##
+## ## Width discipline
+##
+## Every segment declares the widest text it will ever show (`max_text`). The
+## value box is sized from that sample, never from the current reading, so a
+## reading growing inside its slot (`9%` → `100%`) cannot push a neighbour
+## sideways. A reading wider than the sample is elided inside the box.
+##
+## ## State discipline
+##
+## Only `ok` carries a number. `sampling`, `unknown` and `error` all render the
+## same `--`; `unsupported` takes no space. `--` is never a stand-in for a zero.
 
 ## Emitted when a drag settles on a new position, so the owner can persist it.
 signal position_settled(position: Vector2i)
-## Emitted when a segment switch changes, so the owner can persist it.
-signal segments_changed(segments: Dictionary)
+## Emitted when the set of visible metric segments changes, so the owner can
+## persist it. Carries the ordered list of enabled ids.
+signal metrics_changed(metrics: Array)
+## Emitted when a release lands near a screen edge, so the owner can persist it.
+signal dock_edge_changed(edge: String)
+## Emitted for a single click that was not a drag. The owner routes it: open the
+## card, or toggle the pet, depending on the user's `click_action`.
+signal clicked()
+
+# -- geometry ---------------------------------------------------------------
 
 const MIN_WIDTH := 120
-const HEIGHT := 44
+## Visible capsule height. The window is taller by `CAPSULE_INSET` on each side
+## so a hover scale and a drop shadow have room to grow without being clipped.
+const CAPSULE_HEIGHT := 44
+const CAPSULE_INSET := 6
 const EDGE_MARGIN := 16
-const PADDING_H := 12
-const SEGMENT_SEPARATION := 10
-const BACKGROUND := Color(0.08, 0.09, 0.11, 0.86)
-const BORDER := Color(1, 1, 1, 0.10)
+const CONTENT_PAD_H := 19
+const SEGMENT_SLOT := 19
+const DIVIDER_WIDTH := 1
+const DIVIDER_HEIGHT := 14
+const CHIP_HEIGHT := 18
+const CHIP_PAD_H := 6
+const CHIP_MIN_WIDTH := 26
+const CHIP_RADIUS := 9
+const CORNER_RADIUS := 16
+const STATUS_DOT := 8
+
+# -- dock -------------------------------------------------------------------
+
+## A release within this many pixels of a screen edge docks the capsule.
+const DOCK_THRESHOLD := 40
+## Thickness of the strip the capsule collapses into when docked.
+const STRIP_THICKNESS := 16
+## Length of the strip along a left/right edge.
+const STRIP_LENGTH := 64
+
+const DOCK_EDGES := ["none", "top", "bottom", "left", "right"]
+
+# -- interaction ------------------------------------------------------------
+
+## The mouse must move this far before a press becomes a drag. Below it, a
+## press-and-release is a click. Matches Qt's default start distance, which is
+## what the reference implementation used.
+const DRAG_THRESHOLD := 10
+const HOVER_SCALE := 1.02
+const HOVER_SECONDS := 0.12
+
+# -- palette ----------------------------------------------------------------
+
+const BACKGROUND := Color(0.11, 0.12, 0.15, 0.92)
+const BORDER := Color(1, 1, 1, 0.20)
 const CLOCK_COLOR := Color(0.97, 0.98, 1.0, 1.0)
-const METRIC_COLOR := Color(0.75, 0.80, 0.88, 1.0)
+const METRIC_COLOR := Color(0.78, 0.82, 0.89, 1.0)
+const MUTED_COLOR := Color(0.62, 0.66, 0.74, 1.0)
+const UNIT_COLOR := Color(0.62, 0.66, 0.74, 1.0)
+const DIVIDER_COLOR := Color(1, 1, 1, 0.14)
+const WARN_COLOR := Color(0.94, 0.71, 0.30, 1.0)
+const CRIT_COLOR := Color(0.95, 0.47, 0.48, 1.0)
+const ALERT_DOT := Color(0.95, 0.47, 0.48, 1.0)
+const CHIP_BORDER := Color(1, 1, 1, 0.30)
+const STATUS_OK := Color(0.30, 0.86, 0.52, 1.0)
+const STATUS_BUSY := Color(0.94, 0.71, 0.30, 1.0)
+
+const PRIMARY_FONT_SIZE := 15
+const METRIC_FONT_SIZE := 13
+const LABEL_FONT_SIZE := 10
+const UNIT_FONT_SIZE := 10
+const CHIP_FONT_SIZE := 10
+
 const UNKNOWN_TEXT := "--"
+const ELLIPSIS := "…"
 
-const SEGMENT_ORDER := ["time", "cpu", "mem", "net"]
+## Width samples, mirroring `service/island/segments.py`. Duplicated here because
+## the capsule measures before the first status arrives: an empty capsule must
+## already be as wide as one with a full reading, or the first sample resizes it.
+const MAX_TEXT := {
+	"cpu": "888",
+	"mem": "888",
+	"gpu": "100",
+	"fps": "9999+",
+	"network": "↓1023M ↑1023M 999ms",
+}
+const LABELS := {
+	"cpu": "CPU",
+	"mem": "内存",
+	"gpu": "GPU",
+	"fps": "FPS",
+	"network": "",
+}
+const PERCENT_SEGMENTS := ["cpu", "mem", "gpu"]
+const METRIC_ORDER := ["network", "cpu", "mem", "gpu", "fps"]
+## Worst-case primary text per mode, used to keep the clock column fixed.
+const PRIMARY_SAMPLES := {
+	"time": "88:88",
+	"balance": "余额 ¥88888.88",
+	"balance_tier": "空闲 → 88:88",
+}
+## The primary segment's elide budget in custom mode. Time, balance and the
+## pricing tier are fixed-width anchors and are never elided.
+const PRIMARY_ELIDE_PX := 96
 
-var row: HBoxContainer
-var time_label: Label
-var cpu_label: Label
-var mem_label: Label
-var net_label: Label
-## Which segments the user wants on screen. Time is the main information and
-## stays visible unless a settings file says otherwise; the numerical segments
-## default to on because the window exists for exactly those readings.
-var segments := {"time": true, "cpu": true, "mem": true, "net": true}
-## Last applied status document. Kept so a visibility change can re-render
-## without asking the service again.
+# -- state ------------------------------------------------------------------
+
+## The metric segments the user wants, in display order. Mirrors
+## `island.metrics` in the settings document.
+var metric_ids: Array = ["cpu", "mem", "network", "gpu"]
+var show_info := true
+var show_status := true
+var info_mode := "time"
+var custom_text := ""
+var click_action := "expand"
+var edge_dock := true
+var dock_edge := "none"
+var hidden_chat := true
+
+## Last applied status document (`island.status` payload). Kept so a settings
+## change can re-render without asking the service again.
 var status := {}
-var now_clock: Callable = Callable()
-## Where position and segment switches are persisted. Empty keeps everything
-## in memory (tests and a first run without a data directory).
+## Last applied balance document (`island.balance` payload), or {} when none.
+var balance := {}
+## Where position is persisted. Empty keeps everything in memory (tests and a
+## first run without a data directory).
 var config_path := ""
 
+## Injectable clock: `{"hour": int, "minute": int, "weekday": int}` where weekday
+## counts 0 = Sunday. Invalid uses the system clock.
+var now_clock: Callable = Callable()
+## Injectable text measurement. Invalid uses the theme's fallback font.
+var measure_text: Callable = Callable()
+
+var panel: PanelContainer
+var row: HBoxContainer
 var _built := false
-## The work area the capsule is currently pinned to, as set by `open`. An empty
-## rect means no screen has been resolved yet, so width changes only resize the
-## window without moving it.
+var _visible_segments: Array = []
+var _label_nodes: Dictionary = {}
+var _divider_nodes: Array = []
+var _chip_node: Control
+
+## The work area the capsule is pinned to, as set by `open`.
 var work_area := Rect2i()
 var _dragging := false
 var _drag_offset := Vector2i.ZERO
-var _last_clock_minute := -1
+var _press_at := Vector2i.ZERO
+var _drag_origin := Vector2i.ZERO
+var _last_clock_key := ""
+var _last_tier_key := ""
 var _save_due := 0
 var _config := {}
+var _scale_tween: Tween
+var _mode := "normal"
+var _hover_peek := false
 
 
 func _init() -> void:
@@ -64,54 +187,344 @@ func _init() -> void:
 	transparent_bg = true
 	# Ambient information must never steal the keyboard.
 	unfocusable = true
-	size = Vector2i(MIN_WIDTH, HEIGHT)
+	size = Vector2i(MIN_WIDTH, CAPSULE_HEIGHT + CAPSULE_INSET * 2)
 	visible = false
 
 
 func _ready() -> void:
 	_ensure_nodes()
-	_refresh_clock(true)
+	_render()
 
 
 func _process(_delta: float) -> void:
-	_refresh_clock()
+	_render_clock()
 	if _save_due > 0 and Time.get_ticks_msec() >= _save_due:
 		_save_due = 0
 		write_config()
+
+
+# -- construction -----------------------------------------------------------
 
 
 func _ensure_nodes() -> void:
 	if _built:
 		return
 	_built = true
-	var panel := PanelContainer.new()
-	panel.set_anchors_preset(Control.PRESET_FULL_RECT)
 	var style := StyleBoxFlat.new()
 	style.bg_color = BACKGROUND
-	style.set_corner_radius_all(22)
-	style.content_margin_left = PADDING_H
-	style.content_margin_right = PADDING_H
-	style.content_margin_top = 4
-	style.content_margin_bottom = 4
+	style.set_corner_radius_all(CORNER_RADIUS)
 	style.border_color = BORDER
 	style.set_border_width_all(1)
+	style.content_margin_left = CONTENT_PAD_H
+	style.content_margin_right = CONTENT_PAD_H
+	style.content_margin_top = 0
+	style.content_margin_bottom = 0
+	panel = PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", style)
-	add_child(panel)
-	# The panel covers the whole capsule and is the drag surface: every label
-	# sits on top of it, but a press anywhere still reaches this container.
+	panel.set_anchors_preset(Control.PRESET_FULL_RECT)
+	# The panel is inset vertically so a hover scale has room to grow.
+	panel.offset_top = CAPSULE_INSET
+	panel.offset_bottom = -CAPSULE_INSET
+	panel.offset_left = 0
+	panel.offset_right = 0
+	# The panel covers the whole capsule and is the drag surface.
 	panel.mouse_filter = Control.MOUSE_FILTER_STOP
 	panel.gui_input.connect(_on_gui_input)
+	panel.mouse_entered.connect(_on_mouse_entered)
+	panel.mouse_exited.connect(_on_mouse_exited)
+	add_child(panel)
 	row = HBoxContainer.new()
-	row.add_theme_constant_override("separation", SEGMENT_SEPARATION)
+	row.add_theme_constant_override("separation", SEGMENT_SLOT)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(row)
-	time_label = _make_label("09:05", 16, CLOCK_COLOR)
-	cpu_label = _make_label("CPU --", 12, METRIC_COLOR)
-	mem_label = _make_label("内存 --", 12, METRIC_COLOR)
-	net_label = _make_label("↓-- ↑--", 12, METRIC_COLOR)
-	_apply_visibility()
-	_fit_width()
+
+
+func _clear_row() -> void:
+	for child in row.get_children():
+		child.queue_free()
+		row.remove_child(child)
+	_visible_segments = []
+	_label_nodes = {}
+	_divider_nodes = []
+	_chip_node = null
+
+
+# -- rendering --------------------------------------------------------------
+
+## Rebuilds the visible row from the current settings and status.
+func _render() -> void:
+	_ensure_nodes()
+	var segments := compose_segments()
+	_visible_segments = segments
+	var available := available_width()
+	var plan := plan_row(segments, available, _measure)
+	_render_plan(segments, plan)
+	_fit_width(plan)
+
+
+## Assembles the primary segment and the configured metric segments.
+##
+## A metric the service reported as `unsupported` is dropped here rather than
+## shown as `--`: "this machine has no such capability" must not occupy space on
+## a capsule whose whole job is to stay narrow. A metric the user turned off is
+## dropped for the same reason, but it stays visible in the card.
+func compose_segments() -> Array:
+	var segments: Array = []
+	if show_info:
+		segments.append(primary_segment())
+	var entries: Variant = status.get("segments")
+	if not entries is Dictionary:
+		entries = {}
+	var order := _configured_metrics()
+	for id in order:
+		var entry: Variant = entries.get(id)
+		if not entry is Dictionary:
+			# No status yet: show the shape with `--` so the capsule's width is
+			# already final before the first sample arrives.
+			entry = {"id": id, "state": "sampling", "text": UNKNOWN_TEXT,
+				"max_text": MAX_TEXT.get(id, UNKNOWN_TEXT),
+				"label": LABELS.get(id, ""), "severity": ""}
+		if String(entry.get("state", "")) == "unsupported":
+			continue
+		segments.append(metric_segment(id, entry))
+	if show_status:
+		segments.append(status_segment())
+	return segments
+
+
+func _configured_metrics() -> Array:
+	var result: Array = []
+	for id in metric_ids:
+		var key := String(id)
+		if not METRIC_ORDER.has(key) or result.has(key):
+			continue
+		result.append(key)
+	return result
+
+
+## The primary segment: clock, balance, pricing tier or custom text.
+##
+## The width sample is the mode's worst case, never the current text, so the
+## clock column cannot breathe with the digits. Only `custom` may be elided:
+## time, balance and the tier are the capsule's anchors.
+func primary_segment() -> Dictionary:
+	var sample: String = String(PRIMARY_SAMPLES.get(info_mode, PRIMARY_SAMPLES["time"]))
+	var elide_px := 0
+	var text := ""
+	var severity := ""
+	match info_mode:
+		"custom":
+			text = custom_text.strip_edges()
+			if text.is_empty():
+				text = "自定义"
+			sample = text
+			elide_px = PRIMARY_ELIDE_PX
+		"balance":
+			text = balance_primary_text(balance)
+			if not bool(balance.get("ok", false)):
+				severity = "warn"
+		"balance_tier":
+			text = pricing_tier_text(_now())
+		_:
+			var now := _now()
+			text = format_clock(int(now.get("hour", 0)), int(now.get("minute", 0)))
+	return {
+		"id": "primary",
+		"kind": "primary",
+		"label": "",
+		"text": text,
+		"max_text": sample,
+		"unit": "",
+		"state": "ok",
+		"severity": severity,
+		"elide_px": elide_px,
+	}
+
+
+## One metric segment from its service entry.
+func metric_segment(id: String, entry: Dictionary) -> Dictionary:
+	var state := String(entry.get("state", "unknown"))
+	var text := String(entry.get("text", UNKNOWN_TEXT))
+	if state != "ok":
+		text = UNKNOWN_TEXT
+	var unit := ""
+	var box_text := String(entry.get("max_text", MAX_TEXT.get(id, UNKNOWN_TEXT)))
+	if PERCENT_SEGMENTS.has(id) and state == "ok" and text.ends_with("%"):
+		# Values and units live in separate boxes so a unit never shifts the
+		# number, mirroring the reference layout.
+		text = text.substr(0, text.length() - 1)
+		unit = "%"
+	return {
+		"id": id,
+		"kind": "metric",
+		"label": String(entry.get("label", LABELS.get(id, ""))),
+		"text": text,
+		"max_text": box_text,
+		"unit": unit,
+		"state": state,
+		"severity": String(entry.get("severity", "")),
+		"elide_px": 0,
+	}
+
+
+func status_segment() -> Dictionary:
+	var busy := _busy()
+	return {
+		"id": "status",
+		"kind": "status",
+		"label": "",
+		"text": "",
+		"max_text": "",
+		"unit": "",
+		"state": "ok",
+		"severity": "",
+		"elide_px": 0,
+		"busy": busy,
+	}
+
+
+## Whether the last sample was readable. The status dot is green when it was and
+## amber when it was not, which is the only thing that distinguishes the four
+## non-ok states on the capsule itself.
+func _busy() -> bool:
+	var entries: Variant = status.get("segments")
+	if not entries is Dictionary:
+		return false
+	var cpu: Variant = (entries as Dictionary).get("cpu")
+	if not cpu is Dictionary:
+		return false
+	var state := String((cpu as Dictionary).get("state", ""))
+	return state != "ok" and not state.is_empty()
+
+
+## The primary segment as it currently reads. Exposed so the card shows the exact
+## same line the capsule does, instead of formatting it a second time.
+func find_primary() -> Dictionary:
+	return primary_segment()
+
+
+## The pricing line for the card, or "" when the primary is not the tier mode.
+##
+## The card always shows the tier as context even when the primary is the clock:
+## it is the one piece of information that explains a balance reading.
+func tier_line() -> String:
+	if info_mode == "balance_tier":
+		return ""
+	return pricing_tier_text(_now())
+
+
+## Builds the row nodes for one plan.
+func _render_plan(segments: Array, plan: Dictionary) -> void:
+	_clear_row()
+	var visible: Array = plan.get("visible", [])
+	var folded: Array = plan.get("folded", [])
+	var by_id := {}
+	for segment in segments:
+		by_id[String(segment.get("id", ""))] = segment
+	var first := true
+	for id in visible:
+		var segment: Variant = by_id.get(id)
+		if not segment is Dictionary:
+			continue
+		if not first:
+			_add_divider()
+		_add_segment(segment, plan)
+		first = false
+	if not folded.is_empty():
+		if not first:
+			_add_divider()
+		_add_chip(folded.size(), plan.get("chip_alert", ""))
+
+
+func _add_divider() -> void:
+	var divider := ColorRect.new()
+	divider.color = DIVIDER_COLOR
+	divider.custom_minimum_size = Vector2i(DIVIDER_WIDTH, DIVIDER_HEIGHT)
+	divider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	divider.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(divider)
+	_divider_nodes.append(divider)
+
+
+func _add_segment(segment: Dictionary, plan: Dictionary) -> void:
+	var kind := String(segment.get("kind", "metric"))
+	if kind == "status":
+		_add_status_dot(bool(segment.get("busy", false)))
+		return
+	var holder := HBoxContainer.new()
+	holder.add_theme_constant_override("separation", 1)
+	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	holder.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(holder)
+	var label_text := String(segment.get("label", ""))
+	if not label_text.is_empty():
+		var label := _make_label(label_text, LABEL_FONT_SIZE, MUTED_COLOR)
+		holder.add_child(label)
+		var gap := Control.new()
+		gap.custom_minimum_size = Vector2i(4, 0)
+		gap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		holder.add_child(gap)
+	var text := String(segment.get("text", ""))
+	var sample := String(segment.get("max_text", ""))
+	var elide_px := int(segment.get("elide_px", 0))
+	if elide_px > 0 and bool(plan.get("elide_primary", false)):
+		text = elide_to_width(text, elide_px, _measure)
+	var font_size := PRIMARY_FONT_SIZE if kind == "primary" else METRIC_FONT_SIZE
+	var color := CLOCK_COLOR if kind == "primary" else METRIC_COLOR
+	var severity := String(segment.get("severity", ""))
+	if severity == "warn":
+		color = WARN_COLOR
+	elif severity == "crit":
+		color = CRIT_COLOR
+	var value := _make_label(text, font_size, color)
+	value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	# The box is sized by the declared sample: a reading shorter than it stays
+	# inside, and the capsule never resizes as values change.
+	var box := maxf(_measure(text, font_size), _measure(sample, font_size))
+	value.custom_minimum_size = Vector2i(int(ceil(box)), 0)
+	holder.add_child(value)
+	_label_nodes[String(segment.get("id", ""))] = value
+	var unit := String(segment.get("unit", ""))
+	if not unit.is_empty():
+		var unit_label := _make_label(unit, UNIT_FONT_SIZE, UNIT_COLOR)
+		holder.add_child(unit_label)
+
+
+func _add_status_dot(busy: bool) -> void:
+	var dot := ColorRect.new()
+	# The dot is the status segment: 8 px, no text, no width of its own beyond
+	# the declared slot. Its colour is the whole reading.
+	dot.color = STATUS_BUSY if busy else STATUS_OK
+	dot.custom_minimum_size = Vector2i(STATUS_DOT, STATUS_DOT)
+	dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(dot)
+
+
+func _add_chip(count: int, alert: String) -> void:
+	var chip := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0, 0, 0, 0)
+	style.border_color = CHIP_BORDER
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(CHIP_RADIUS)
+	style.content_margin_left = CHIP_PAD_H
+	style.content_margin_right = CHIP_PAD_H
+	chip.add_theme_stylebox_override("panel", style)
+	chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	chip.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var text := "+%d" % count
+	var width := maxi(CHIP_MIN_WIDTH, int(ceil(_measure(text, CHIP_FONT_SIZE))) + CHIP_PAD_H * 2)
+	chip.custom_minimum_size = Vector2i(width, CHIP_HEIGHT)
+	var label := _make_label(text, CHIP_FONT_SIZE, MUTED_COLOR)
+	if alert == "crit":
+		label.add_theme_color_override("color", CRIT_COLOR)
+	elif alert == "warn":
+		label.add_theme_color_override("color", WARN_COLOR)
+	chip.add_child(label)
+	row.add_child(chip)
+	_chip_node = chip
 
 
 func _make_label(text: String, font_size: int, color: Color) -> Label:
@@ -119,91 +532,252 @@ func _make_label(text: String, font_size: int, color: Color) -> Label:
 	label.text = text
 	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	label.add_theme_font_size_override("font_size", font_size)
-	label.add_theme_color_override("font_color", color)
+	label.add_theme_color_override("color", color)
 	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row.add_child(label)
 	return label
 
 
-## Applies the per-segment switches to the labels without asking the service.
-func _apply_visibility() -> void:
-	if not _built:
-		return
-	time_label.visible = bool(segments.get("time", true))
-	cpu_label.visible = bool(segments.get("cpu", true))
-	mem_label.visible = bool(segments.get("mem", true))
-	net_label.visible = bool(segments.get("net", true))
-	_fit_width()
+# -- measurement ------------------------------------------------------------
 
 
-## Shows every enabled segment. At least the clock keeps the capsule anchored
-## even when the user turned every metric off.
-func set_segments(next: Dictionary) -> void:
-	for key in SEGMENT_ORDER:
-		if next.has(key):
-			segments[key] = bool(next[key])
-	_apply_visibility()
-	segments_changed.emit(segments.duplicate())
+func _measure(text: String, font_size: int) -> float:
+	if measure_text.is_valid():
+		var value: Variant = measure_text.call(text, font_size)
+		if value is int or value is float:
+			return float(value)
+		return 0.0
+	var font := ThemeDB.fallback_font
+	if font == null:
+		# Headless without a theme font: characters are the honest fallback.
+		return float(text.length()) * float(font_size) * 0.6
+	return font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 
 
-func set_segment_visible(name: String, value: bool) -> void:
-	if not SEGMENT_ORDER.has(name):
-		return
-	segments[name] = value
-	_apply_visibility()
-	segments_changed.emit(segments.duplicate())
-
-
-func segment_visible(name: String) -> bool:
-	return bool(segments.get(name, false))
-
-
-## Sizes the capsule to its content, with the 120 px floor from the spec.
+## Cuts text so that the result fits into `limit` pixels, ending with an ellipsis.
 ##
-## The capsule normally sits against the work area's right edge, so a width
-## change must grow it leftwards. Anchoring the top-left corner instead pushed
-## the right edge past the screen whenever the first sample arrived (observed:
-## 197 px at x=2347 growing to 245 px, right edge 2592 on a 2560 px screen).
-func _fit_width() -> void:
+## Used only for the custom primary text, which is the one segment allowed to
+## shrink; every other reading fits inside its declared sample by construction.
+static func elide_to_width(text: String, limit: int, measure: Callable,
+		font_size := PRIMARY_FONT_SIZE) -> String:
+	if limit <= 0 or text.is_empty():
+		return text
+	if _call_measure(measure, text, font_size) <= float(limit):
+		return text
+	if _call_measure(measure, ELLIPSIS, font_size) > float(limit):
+		# Not even the ellipsis fits: an empty cell is the honest answer.
+		return ""
+	var low := 0
+	var high := text.length()
+	while low < high:
+		var middle := int((low + high + 1) / 2.0)
+		var candidate := text.substr(0, middle) + ELLIPSIS
+		if _call_measure(measure, candidate, font_size) <= float(limit):
+			low = middle
+		else:
+			high = middle - 1
+	return text.substr(0, low) + ELLIPSIS
+
+
+static func _call_measure(measure: Callable, text: String, font_size: int) -> float:
+	var value: Variant = measure.call(text, font_size)
+	if value is int or value is float:
+		return float(value)
+	return 0.0
+
+
+# -- shrink pipeline --------------------------------------------------------
+
+
+## One row of segments, and how much of it survives a narrow screen.
+##
+## The sacrifice order is the reference implementation's: the primary text is
+## elided (custom only), then metric segments are folded from the tail into a
+## `+N` chip. Fold order is the reverse of the display order, because the tail
+## is what the user ranked lowest.
+##
+## ``available`` ≤ 0 means the screen is unknown: nothing is folded, and the
+## caller clamps instead. A plan that fits at the widest level is returned
+## unchanged, so a wide screen never folds anything.
+static func plan_row(segments: Array, available: int, measure: Callable) -> Dictionary:
+	var width := row_width(segments, measure)
+	var can_elide := false
+	for segment in segments:
+		if int(segment.get("elide_px", 0)) > 0:
+			can_elide = true
+			break
+	if available <= 0 or width <= available:
+		return {"visible": _ids(segments), "folded": [], "elide_primary": false,
+			"chip_alert": "", "width": width}
+	var metrics: Array = []
+	for segment in segments:
+		if String(segment.get("kind", "")) == "metric":
+			metrics.append(segment)
+	# Fold from the tail, one more segment at a time, until the row fits. The
+	# fold list is reported in the order the segments were sacrificed, so the
+	# first entry is always the tail.
+	var folded: Array = []
+	var kept := segments.duplicate()
+	for index in range(metrics.size() - 1, -1, -1):
+		var victim: Dictionary = metrics[index]
+		kept.erase(victim)
+		folded.append(victim)
+		var candidate := row_width(kept, measure) + chip_width(folded.size(), measure) \
+			+ (SEGMENT_SLOT if not kept.is_empty() else 0)
+		if candidate <= available:
+			return {"visible": _ids(kept), "folded": _ids(folded), "elide_primary": false,
+				"chip_alert": highest_severity(folded), "width": candidate}
+	var last := {"visible": _ids(kept), "folded": _ids(folded),
+		"elide_primary": can_elide, "chip_alert": highest_severity(folded),
+		"width": row_width(kept, measure) + chip_width(folded.size(), measure)}
+	if can_elide:
+		# The last resort: elide the custom primary text. Time, balance and the
+		# pricing tier keep their full text because their mode sets elide_px to 0.
+		last["width"] = available
+		return last
+	last["elide_primary"] = false
+	return last
+
+
+static func _ids(segments: Array) -> Array:
+	var ids: Array = []
+	for segment in segments:
+		ids.append(String(segment.get("id", "")))
+	return ids
+
+
+## Width of one row of segments, dividers included.
+static func row_width(segments: Array, measure: Callable) -> int:
+	if segments.is_empty():
+		return MIN_WIDTH
+	var total := 0.0
+	var first := true
+	for segment in segments:
+		var kind := String(segment.get("kind", "metric"))
+		if kind == "status":
+			if not first:
+				total += SEGMENT_SLOT
+			total += 8.0
+			first = false
+			continue
+		if not first:
+			total += SEGMENT_SLOT
+		var label := String(segment.get("label", ""))
+		if not label.is_empty():
+			total += _measure_via(measure, label, LABEL_FONT_SIZE) + 4.0
+		var sample := String(segment.get("max_text", ""))
+		var text := String(segment.get("text", ""))
+		var elide_px := int(segment.get("elide_px", 0))
+		var font_size := PRIMARY_FONT_SIZE if kind == "primary" else METRIC_FONT_SIZE
+		var box := maxf(_measure_via(measure, text, font_size),
+			_measure_via(measure, sample, font_size))
+		if elide_px > 0:
+			box = minf(box, float(elide_px))
+		total += box
+		var unit := String(segment.get("unit", ""))
+		if not unit.is_empty():
+			total += 1.0 + _measure_via(measure, unit, UNIT_FONT_SIZE)
+		first = false
+	return maxi(MIN_WIDTH, int(ceil(total)) + CONTENT_PAD_H * 2)
+
+
+static func chip_width(count: int, measure: Callable) -> int:
+	var text := "+%d" % count
+	return maxi(CHIP_MIN_WIDTH,
+		int(ceil(_measure_via(measure, text, CHIP_FONT_SIZE))) + CHIP_PAD_H * 2)
+
+
+static func _measure_via(measure: Callable, text: String, font_size: int) -> float:
+	var value: Variant = measure.call(text, font_size)
+	if value is int or value is float:
+		return float(value)
+	return 0.0
+
+
+static func highest_severity(segments: Array) -> String:
+	var level := ""
+	for segment in segments:
+		var severity := String(segment.get("severity", ""))
+		if severity == "crit":
+			return "crit"
+		if severity == "warn":
+			level = "warn"
+	return level
+
+
+## Widest row the capsule may occupy: the work area minus the margins both sides.
+func available_width() -> int:
+	if work_area.size.x <= 0:
+		return 0
+	return maxi(MIN_WIDTH, work_area.size.x - EDGE_MARGIN * 2)
+
+
+## Growth anchor: keep the edge the capsule is closest to.
+##
+## A capsule pinned to the right edge must grow leftwards; anchoring the left
+## edge instead pushed the right edge past the screen whenever the first sample
+## arrived (observed: 197 px at x=2347 growing to 245 px on a 2560 px screen).
+static func anchored_x(x: int, width: int, new_width: int,
+		screen_left: int, screen_width: int) -> int:
+	if screen_width <= 0:
+		return int(x)
+	var center := float(x) + float(width) / 2.0
+	var offset := center - float(screen_left)
+	var third := float(screen_width) / 3.0
+	if offset < third:
+		return int(x)
+	if offset >= 2.0 * third:
+		return int(round(float(x) + float(width) - float(new_width)))
+	return int(round(center - float(new_width) / 2.0))
+
+
+func _fit_width(plan: Dictionary) -> void:
 	if not _built:
 		return
-	var content := row.get_combined_minimum_size()
-	var width := maxi(MIN_WIDTH, int(ceil(content.x)) + PADDING_H * 2)
-	var height := maxi(HEIGHT, int(ceil(content.y)) + 8)
-	var old_size := size
-	if old_size == Vector2i(width, height):
+	var width := maxi(MIN_WIDTH, int(plan.get("width", MIN_WIDTH)))
+	var height := CAPSULE_HEIGHT + CAPSULE_INSET * 2
+	var old := size
+	if old == Vector2i(width, height):
 		return
-	var right_anchored := work_area.size.x > 0 \
-		and absf(float(position.x + old_size.x - work_area.end.x)) <= EDGE_MARGIN + 1.0
+	var anchor := position.x
+	if work_area.size.x > 0:
+		anchor = anchored_x(position.x, old.x, width,
+			work_area.position.x, work_area.size.x)
 	size = Vector2i(width, height)
-	if right_anchored:
-		position.x = work_area.end.x - width
+	position.x = anchor
 	if work_area.size.x > 0 and work_area.size.y > 0:
 		_clamp_to_work(work_area)
 
 
-## Renders one `island.status` document. A missing or `unknown` metric shows
+# -- status ----------------------------------------------------------------
+
+
+## Renders one `island.status` document. A missing or unreadable metric shows
 ## `--`, never a fabricated zero.
 func apply_status(sample: Dictionary) -> void:
-	_ensure_nodes()
 	status = sample.duplicate(true) if sample is Dictionary else {}
-	cpu_label.text = "CPU " + format_percent(status.get("cpu", null))
-	mem_label.text = "内存 " + format_percent(status.get("mem", null))
-	net_label.text = format_network(status.get("net_down", null), status.get("net_up", null))
-	_fit_width()
+	_render()
 
 
-## Rewrites the clock at most once per minute. `force` is for the first frame
-## and for tests that inject a fixed clock.
-func _refresh_clock(force := false) -> void:
-	_ensure_nodes()
-	var now := _now()
-	var minute := int(now.get("hour", 0)) * 60 + int(now.get("minute", 0))
-	if not force and minute == _last_clock_minute:
+## Renders one `island.balance` document. A failed query keeps the segment text
+## at `余额 --` and colours it as a warning rather than hiding the problem.
+func apply_balance(document: Dictionary) -> void:
+	balance = document.duplicate(true) if document is Dictionary else {}
+	if info_mode == "balance":
+		_render()
+
+
+func _render_clock() -> void:
+	if not _built:
 		return
-	_last_clock_minute = minute
-	time_label.text = format_clock(int(now.get("hour", 0)), int(now.get("minute", 0)))
-	_fit_width()
+	var now := _now()
+	var key := "%d:%d" % [int(now.get("hour", 0)), int(now.get("minute", 0))]
+	if info_mode == "balance_tier":
+		key += "|tier"
+	if key == _last_clock_key:
+		return
+	_last_clock_key = key
+	if info_mode == "time" or info_mode == "balance_tier":
+		_render()
 
 
 func _now() -> Dictionary:
@@ -211,22 +785,23 @@ func _now() -> Dictionary:
 		var value: Variant = now_clock.call()
 		if value is Dictionary:
 			return value
-	var moment := Time.get_time_dict_from_system()
-	return {"hour": int(moment.hour), "minute": int(moment.minute)}
+	var moment := Time.get_datetime_dict_from_system()
+	# Godot's datetime dict uses 0 = Sunday, the same convention this window's
+	# pricing helper expects.
+	return {"hour": int(moment.hour), "minute": int(moment.minute),
+		"weekday": int(moment.weekday)}
 
 
 # -- formatting -------------------------------------------------------------
 
 
-## `HH:MM` on a 24-hour clock. The hour is never abbreviated, so a narrow
-## capsule still shows the whole reading.
 static func format_clock(hour: int, minute: int) -> String:
 	return "%02d:%02d" % [clampi(hour, 0, 23), clampi(minute, 0, 59)]
 
 
 ## CPU/memory percentage: `0%`, `61%`, `999%`. Anything unreadable is `--`.
-## Values are rounded, not clamped, so an impossible reading is visibly wrong
-## instead of silently pinned to 100.
+## Values are rounded, not clamped, so an impossible reading looks wrong instead
+## of being silently pinned to 100.
 static func format_percent(value: Variant) -> String:
 	var number: Variant = _finite(value)
 	if number == null:
@@ -234,25 +809,61 @@ static func format_percent(value: Variant) -> String:
 	return "%d%%" % int(round(float(number)))
 
 
-## Bytes per second as a compact token: `0K`, `340K`, `1.2M`. K is KB/s and M
-## is MB/s; the units are compact so a changing value does not resize the
-## capsule every second. An unreadable rate is `--`.
+## Bytes per second as a compact token, on the reference implementation's ladder.
 static func format_rate(value: Variant) -> String:
 	var number: Variant = _finite(value)
 	if number == null:
 		return UNKNOWN_TEXT
 	var rate := maxf(0.0, float(number))
-	if rate < 1024.0 * 1024.0:
+	var mib := 1024.0 * 1024.0
+	var gib := mib * 1024.0
+	if rate < 1024.0:
+		return "%dB" % int(round(rate))
+	if rate < mib:
 		return "%dK" % int(round(rate / 1024.0))
-	if rate < 100.0 * 1024.0 * 1024.0:
-		return "%.1fM" % (rate / 1024.0 / 1024.0)
-	return "%dM" % int(round(rate / 1024.0 / 1024.0))
+	if rate < 100.0 * mib:
+		return "%.1fM" % (rate / mib)
+	if rate < gib:
+		return "%dM" % int(round(rate / mib))
+	if rate < 100.0 * gib:
+		return "%.1fG" % (rate / gib)
+	return "%dG" % int(round(rate / gib))
 
 
-## The network segment: debit then credit, both compact. Either side unknown
-## shows `--` for that side only.
+## ``23ms``; a lost or unmeasured probe is ``--``.
+static func format_latency(value: Variant, lost := false) -> String:
+	if lost:
+		return UNKNOWN_TEXT
+	var number: Variant = _finite(value)
+	if number == null:
+		return UNKNOWN_TEXT
+	return "%dms" % int(round(maxf(0.0, float(number))))
+
+## The network segment, fixed at three five-column slots so a changing rate
+## cannot resize the capsule.
+static func format_network_slot(down: Variant, up: Variant, latency: Variant = null) -> String:
+	var d := format_rate(down).rpad(5)
+	var u := format_rate(up).rpad(5)
+	var l := format_latency(latency).rpad(5)
+	return "↓%s ↑%s %s" % [d, u, l]
+
+
+## Debit and credit only: the compact form kept for callers that predate latency.
 static func format_network(down: Variant, up: Variant) -> String:
 	return "↓%s ↑%s" % [format_rate(down), format_rate(up)]
+
+
+static func format_fps(value: Variant) -> String:
+	var number: Variant = _finite(value)
+	if number == null:
+		return UNKNOWN_TEXT
+	var frames := float(number)
+	if frames < 0.0:
+		return UNKNOWN_TEXT
+	var rounded := int(round(frames))
+	if rounded > 9999:
+		return "9999+"
+	return "%d" % rounded
 
 
 static func _finite(value: Variant) -> Variant:
@@ -266,35 +877,110 @@ static func _finite(value: Variant) -> Variant:
 	return number
 
 
+# -- balance and pricing ----------------------------------------------------
+
+
+## The capsule's balance line: one number, no split (the split belongs in the card).
+static func balance_primary_text(document: Dictionary) -> String:
+	if not bool(document.get("ok", false)):
+		return "余额 --"
+	var text := String(document.get("text", ""))
+	if text.is_empty():
+		return "余额 --"
+	# `余额 ¥12.34（充值 ¥10.00 / 赠送 ¥2.34）` is the card's long form; the
+	# capsule shows only the total so the anchor stays one width.
+	var cut := text.find("（")
+	if cut > 0:
+		return text.substr(0, cut)
+	return text
+
+
+## DeepSeek's pricing window in Beijing time: peak is 09:00-12:00 and 14:00-18:00
+## Monday to Friday, excluding weekends. Everything else is idle.
+##
+## No holiday calendar ships with the engine, so a public holiday is treated as
+## an ordinary weekday and a make-up working Saturday as a weekend — the same
+## documented degradation as the reference implementation.
+static func pricing_tier(hour: int, weekday: int) -> String:
+	if weekday == 0 or weekday == 6:
+		return "idle"
+	var minute_of_day := hour * 60
+	if (minute_of_day >= 9 * 60 and minute_of_day < 12 * 60) \
+			or (minute_of_day >= 14 * 60 and minute_of_day < 18 * 60):
+		return "peak"
+	return "idle"
+
+
+## ``空闲 → 09:00``: the tier the capsule is in, and when it changes.
+##
+## Computed locally: the pricing window is a calendar rule, so asking a server
+## once a minute would be both slow and pointless.
+static func pricing_tier_text(now: Dictionary) -> String:
+	var hour := int(now.get("hour", 0))
+	var weekday := int(now.get("weekday", 0))
+	var tier := pricing_tier(hour, weekday)
+	var label := "高峰" if tier == "peak" else "空闲"
+	var next := next_tier_switch(hour, weekday)
+	if next.is_empty():
+		return label
+	return "%s → %s" % [label, next]
+
+
+## The next boundary where the tier flips, as `HH:MM`, `明天 09:00` or `下周一 09:00`.
+##
+## Boundaries are the four window edges plus midnight, which ends a Friday
+## evening (or a weekend) into the weekend. The answer is the first boundary
+## strictly after `hour` whose tier differs from the tier just before it, which
+## is the definition of a switch — comparing against the current tier instead
+## would skip a boundary that flips out and back inside one afternoon.
+static func next_tier_switch(hour: int, weekday: int) -> String:
+	for boundary in [9, 12, 14, 18]:
+		if hour < boundary:
+			var before := pricing_tier(boundary - 1, weekday)
+			var after := pricing_tier(boundary, weekday)
+			if before != after:
+				return format_clock(boundary, 0)
+	# Past the last window edge the next change is the following morning, except
+	# that a Friday evening or a weekend waits for Monday.
+	if weekday == 4 or weekday == 5 or weekday == 6:
+		return "下周一 09:00"
+	return "明天 09:00"
+
+
 # -- placement --------------------------------------------------------------
 
 
-## The default resting spot: 16 px inside the primary work area's top-right
-## corner. Kept a pure function so tests can pass a fixed work area.
+## The default resting spot: 16 px inside the work area's top-right corner.
 static func default_position(work: Rect2i, window_size: Vector2i) -> Vector2i:
 	return Vector2i(
 		work.position.x + maxi(0, work.size.x - window_size.x - EDGE_MARGIN),
 		work.position.y + EDGE_MARGIN)
 
 
-## Opens the capsule at its saved spot, or at the default one on a first run.
 func open(work: Rect2i) -> void:
 	_ensure_nodes()
 	read_config()
 	work_area = work
+	# Measure first: `_render` sets the capsule's final width, and the strip
+	# geometry depends on it. Docking before the first render would collapse a
+	# 120 px placeholder into a strip of the wrong length.
+	_render()
 	var saved: Variant = _config.get("placement")
 	if saved is Dictionary:
 		position = placement_to_position(saved, work, size)
 	else:
 		position = default_position(work, size)
+	if dock_edge != "none" and edge_dock:
+		_enter_dock(dock_edge, work)
+	else:
+		_mode = "normal"
+		_apply_normal_geometry()
 	_clamp_to_work(work)
 	visible = true
-	_refresh_clock(true)
 
 
 ## Normalized top-left corner, the same resolution-independent form the pet's
-## own placement uses, so a smaller screen keeps the capsule inside the work
-## area instead of hanging it off the desktop.
+## own placement uses, so a smaller screen keeps the capsule inside the work area.
 func placement_from_position(work: Rect2i) -> Dictionary:
 	return {
 		"x": clampf(float(position.x - work.position.x) / maxf(1.0, float(work.size.x)), 0.0, 1.0),
@@ -303,10 +989,8 @@ func placement_from_position(work: Rect2i) -> Dictionary:
 
 
 static func placement_to_position(saved: Dictionary, work: Rect2i, window_size: Vector2i) -> Vector2i:
-	var x := float(saved.get("x", 1.0))
-	var y := float(saved.get("y", 0.0))
-	x = clampf(x, 0.0, 1.0)
-	y = clampf(y, 0.0, 1.0)
+	var x := clampf(float(saved.get("x", 1.0)), 0.0, 1.0)
+	var y := clampf(float(saved.get("y", 0.0)), 0.0, 1.0)
 	return Vector2i(
 		work.position.x + int(round(x * work.size.x)),
 		work.position.y + int(round(y * work.size.y)))
@@ -314,50 +998,227 @@ static func placement_to_position(saved: Dictionary, work: Rect2i, window_size: 
 
 func _clamp_to_work(work: Rect2i) -> void:
 	position = Vector2i(
-		clampi(position.x, work.position.x, maxi(work.position.x, work.position.x + work.size.x - size.x)),
-		clampi(position.y, work.position.y, maxi(work.position.y, work.position.y + work.size.y - size.y)))
+		clampi(position.x, work.position.x,
+			maxi(work.position.x, work.position.x + work.size.x - size.x)),
+		clampi(position.y, work.position.y,
+			maxi(work.position.y, work.position.y + work.size.y - size.y)))
 
 
-## Calls `position_settled` once a drag release lands. The owner decides where
-## to persist it; this window only remembers the normalized form when a
-## `config_path` exists.
-func _settle_drag(work: Rect2i) -> void:
-	_config["placement"] = placement_from_position(work)
-	_queue_save()
-	position_settled.emit(position)
+# -- dock -------------------------------------------------------------------
 
 
-func _queue_save() -> void:
-	_save_due = Time.get_ticks_msec() + 300
+## The edge whose distance is within the threshold and smallest, or `none`.
+##
+## All four edges are equal-weighted and the nearest wins, so a user whose top
+## edge is occupied by a system bar can still dock left, right or bottom.
+static func dock_edge_for(rect: Rect2i, work: Rect2i, threshold := DOCK_THRESHOLD) -> String:
+	if work.size.x <= 0 or work.size.y <= 0:
+		return "none"
+	var distances := {
+		"top": absi(rect.position.y - work.position.y),
+		"bottom": absi(work.position.y + work.size.y - (rect.position.y + rect.size.y)),
+		"left": absi(rect.position.x - work.position.x),
+		"right": absi(work.position.x + work.size.x - (rect.position.x + rect.size.x)),
+	}
+	var edge := "none"
+	var best := threshold + 1
+	for key in ["top", "bottom", "left", "right"]:
+		if int(distances[key]) <= best:
+			best = int(distances[key])
+			edge = key
+	return edge if best <= threshold else "none"
 
 
-# -- dragging ---------------------------------------------------------------
+## The strip's rect once docked: squeezed on a horizontal edge, a short bar
+## centred vertically on a vertical one.
+##
+## The vertical bar centres on the window's real middle (`position.y + height/2`),
+## not on a rounded centre: the two differ by 1 px on an even height, and the
+## slide-out animation would drift the strip by 1 px on every cycle.
+static func strip_rect_for(rect: Rect2i, edge: String, work: Rect2i) -> Rect2i:
+	if work.size.x <= 0 or work.size.y <= 0:
+		return rect
+	if edge == "top":
+		return Rect2i(rect.position.x, work.position.y, rect.size.x, STRIP_THICKNESS)
+	if edge == "bottom":
+		return Rect2i(rect.position.x,
+			work.position.y + work.size.y - STRIP_THICKNESS, rect.size.x, STRIP_THICKNESS)
+	if edge == "left" or edge == "right":
+		var length := mini(STRIP_LENGTH, work.size.y)
+		var center_y := rect.position.y + int(rect.size.y / 2.0)
+		var y := clampi(center_y - int(length / 2.0), work.position.y,
+			maxi(work.position.y, work.position.y + work.size.y - length))
+		var x := work.position.x if edge == "left" \
+			else work.position.x + work.size.x - STRIP_THICKNESS
+		return Rect2i(x, y, STRIP_THICKNESS, length)
+	return rect
 
 
-## Starts a drag at a global cursor position. Mouse input calls with
-## `DisplayServer.mouse_get_position()`; tests call it directly because
-## headless has no pointer.
+## The capsule's rect when it slides out of a docked strip.
+static func docked_capsule_rect_for(strip: Rect2i, edge: String, work: Rect2i,
+		capsule_size: Vector2i) -> Rect2i:
+	if edge == "top":
+		return Rect2i(strip.position.x, work.position.y, capsule_size.x, capsule_size.y)
+	if edge == "bottom":
+		return Rect2i(strip.position.x,
+			work.position.y + work.size.y - capsule_size.y, capsule_size.x, capsule_size.y)
+	if edge == "left":
+		var y := clampi(strip.position.y + int(strip.size.y / 2.0) - int(capsule_size.y / 2.0),
+			work.position.y,
+			maxi(work.position.y, work.position.y + work.size.y - capsule_size.y))
+		return Rect2i(work.position.x, y, capsule_size.x, capsule_size.y)
+	if edge == "right":
+		var y := clampi(strip.position.y + int(strip.size.y / 2.0) - int(capsule_size.y / 2.0),
+			work.position.y,
+			maxi(work.position.y, work.position.y + work.size.y - capsule_size.y))
+		return Rect2i(work.position.x + work.size.x - capsule_size.x, y,
+			capsule_size.x, capsule_size.y)
+	return Rect2i(strip.position, capsule_size)
+
+
+func is_docked() -> bool:
+	return _mode == "docked"
+
+
+func _enter_dock(edge: String, work: Rect2i) -> void:
+	if not DOCK_EDGES.has(edge) or edge == "none":
+		_mode = "normal"
+		_apply_normal_geometry()
+		return
+	_mode = "docked"
+	_hover_peek = false
+	dock_edge = edge
+	var strip := strip_rect_for(Rect2i(position, size), edge, work)
+	size = strip.size
+	position = strip.position
+	_apply_strip_visual(true)
+
+
+func _apply_normal_geometry() -> void:
+	_apply_strip_visual(false)
+	_scale_to(1.0)
+
+
+func _apply_strip_visual(strip: bool) -> void:
+	if not _built:
+		return
+	panel.visible = true
+	for child in row.get_children():
+		child.visible = not strip
+
+
+# -- hover ------------------------------------------------------------------
+
+func _scale_to(target: float) -> void:
+	if not _built:
+		return
+	panel.pivot_offset = Vector2(panel.size.x / 2.0, panel.size.y / 2.0)
+	if _scale_tween != null and _scale_tween.is_valid():
+		_scale_tween.kill()
+	_scale_tween = create_tween()
+	_scale_tween.tween_property(panel, "scale", Vector2(target, target), HOVER_SECONDS)
+
+
+func _on_mouse_entered() -> void:
+	if _mode == "docked" and not _hover_peek:
+		_hover_peek = true
+		_slide_out()
+		return
+	if _mode != "docked":
+		_scale_to(HOVER_SCALE)
+
+
+func _on_mouse_exited() -> void:
+	if _mode != "docked":
+		_scale_to(1.0)
+
+
+## Puts the capsule back on screen beside its docked strip.
+func _slide_out() -> void:
+	var work := _current_work_area()
+	var strip := Rect2i(position, size)
+	var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(compose_segments(), _measure)),
+		CAPSULE_HEIGHT + CAPSULE_INSET * 2)
+	var rect := docked_capsule_rect_for(strip, dock_edge, work, capsule_size)
+	size = rect.size
+	position = rect.position
+	_apply_strip_visual(false)
+
+
+func _dock_back() -> void:
+	_hover_peek = false
+	var work := _current_work_area()
+	var strip := strip_rect_for(Rect2i(position, size), dock_edge, work)
+	size = strip.size
+	position = strip.position
+	_apply_strip_visual(true)
+
+
+# -- dragging and clicking --------------------------------------------------
+
+## Starts a press. A press that never travels `DRAG_THRESHOLD` is a click.
 func begin_drag(cursor: Vector2i) -> void:
-	_dragging = true
+	_dragging = false
+	_press_at = cursor
+	_drag_origin = position
 	_drag_offset = cursor - position
 
 
 func drag_to(cursor: Vector2i) -> void:
-	if not _dragging:
+	if _dragging:
+		position = cursor - _drag_offset
 		return
-	position = cursor - _drag_offset
+	if (cursor - _press_at).length() >= DRAG_THRESHOLD:
+		_dragging = true
+		# A drag cancels the docked strip: the user is choosing a new place.
+		if _mode == "docked":
+			_mode = "normal"
+			dock_edge = "none"
+			_apply_strip_visual(false)
+		position = cursor - _drag_offset
 
 
-func end_drag(work := Rect2i()) -> void:
-	if not _dragging:
-		return
+## Ends a press. Returns `true` when it settled as a drag (and therefore not a
+## click). A release near an edge docks the capsule when `edge_dock` is on.
+func end_drag(work := Rect2i()) -> bool:
+	var was_dragging := _dragging
 	_dragging = false
 	if work.size.x > 0 and work.size.y > 0:
 		work_area = work
-		_clamp_to_work(work)
-		_settle_drag(work)
+		if was_dragging:
+			_clamp_to_work(work)
+			var edge := "none"
+			if edge_dock:
+				edge = dock_edge_for(Rect2i(position, size), work)
+			_config["placement"] = placement_from_position(work)
+			_queue_save()
+			position_settled.emit(position)
+			if edge != "none":
+				_enter_dock(edge, work)
+			else:
+				_mode = "normal"
+				dock_edge = "none"
+				_apply_normal_geometry()
+			if edge != String(_config.get("dock_edge", "none")):
+				_config["dock_edge"] = edge
+				dock_edge_changed.emit(edge)
+		else:
+			_resolve_click()
 	else:
 		position_settled.emit(position)
+		if not was_dragging:
+			_resolve_click()
+	return was_dragging
+
+
+func _resolve_click() -> void:
+	if _mode == "docked":
+		# A click on the strip slides it out; the next click on the capsule
+		# follows the configured action.
+		_hover_peek = true
+		_slide_out()
+		return
+	clicked.emit()
 
 
 func is_dragging() -> bool:
@@ -373,7 +1234,7 @@ func _on_gui_input(event: InputEvent) -> void:
 			end_drag(_current_work_area())
 		return
 	var motion := event as InputEventMouseMotion
-	if motion != null and _dragging:
+	if motion != null:
 		drag_to(DisplayServer.mouse_get_position())
 
 
@@ -385,38 +1246,123 @@ func _current_work_area() -> Rect2i:
 # -- persistence ------------------------------------------------------------
 
 
-## Reads a previously saved position and segment switches. A missing or broken
-## file leaves every default in place; the island is ambient, so it must never
-## fail to appear over a bad config.
+## Reads a previously saved position and dock edge. A missing or broken file
+## leaves every default in place: the island is ambient, so it must never fail
+## to appear over a bad config.
 func read_config() -> void:
 	if config_path.is_empty() or not FileAccess.file_exists(config_path):
 		return
 	var raw := FileAccess.get_file_as_string(config_path)
 	if raw.is_empty():
 		return
-	var parsed: Variant = JSON.parse_string(raw)
+	# `JSON.parse_string` prints an engine error for malformed input. The island
+	# is ambient, so a hand-edited file must degrade to defaults silently rather
+	# than spam the console on every launch — hence the instance API plus an
+	# explicit error check instead of the convenience function.
+	var json := JSON.new()
+	if json.parse(raw) != OK:
+		return
+	var parsed: Variant = json.data
 	if not parsed is Dictionary:
 		return
 	_config = parsed
-	var saved: Variant = _config.get("segments")
-	if saved is Dictionary:
-		for key in SEGMENT_ORDER:
-			if (saved as Dictionary).has(key):
-				segments[key] = bool((saved as Dictionary)[key])
-		_apply_visibility()
+	var saved_dock: Variant = _config.get("dock_edge")
+	if saved_dock is String and DOCK_EDGES.has(saved_dock):
+		dock_edge = saved_dock
 
 
-## Writes the current placement and segment switches. Called 300 ms after the
-## last change so a drag does not write the file on every mouse motion.
+## Writes the current placement and dock edge. Called 300 ms after the last
+## change so a drag does not write the file on every mouse motion.
 func write_config(work := Rect2i()) -> bool:
 	if config_path.is_empty():
 		return false
 	if work.size.x > 0 and work.size.y > 0:
 		_config["placement"] = placement_from_position(work)
-	_config["segments"] = segments.duplicate()
+	_config["dock_edge"] = dock_edge
 	var file := FileAccess.open(config_path, FileAccess.WRITE)
 	if file == null:
 		return false
 	file.store_string(JSON.stringify(_config))
 	file.close()
 	return true
+
+
+func _queue_save() -> void:
+	_save_due = Time.get_ticks_msec() + 300
+
+
+# -- settings ---------------------------------------------------------------
+
+
+## Applies the `island` settings group. Only the keys this window owns are read;
+## `metrics` is re-rendered because its order is the display order.
+func apply_settings(group: Dictionary) -> void:
+	show_info = bool(group.get("show_info", true))
+	show_status = bool(group.get("show_status", true))
+	info_mode = String(group.get("info_mode", "time"))
+	custom_text = String(group.get("custom_text", ""))
+	click_action = String(group.get("click_action", "expand"))
+	hidden_chat = bool(group.get("hidden_chat", true))
+	edge_dock = bool(group.get("edge_dock", true))
+	var saved_dock := String(group.get("dock_edge", "none"))
+	if DOCK_EDGES.has(saved_dock):
+		dock_edge = saved_dock
+	var next: Variant = group.get("metrics")
+	if next is Array:
+		metric_ids = _configured_from(next)
+	else:
+		metric_ids = ["cpu", "mem", "network", "gpu"]
+	_last_clock_key = ""
+	if _built:
+		_render()
+
+
+func _configured_from(value: Array) -> Array:
+	var result: Array = []
+	for item in value:
+		var key := String(item)
+		if not METRIC_ORDER.has(key) or result.has(key):
+			continue
+		result.append(key)
+	return result
+
+
+func metric_visible(id: String) -> bool:
+	return _configured_metrics().has(id)
+
+
+func set_metric_visible(id: String, value: bool) -> void:
+	if not METRIC_ORDER.has(id):
+		return
+	var current := _configured_metrics()
+	if value and not current.has(id):
+		current.append(id)
+	elif not value and current.has(id):
+		current.erase(id)
+	metric_ids = current
+	if _built:
+		_render()
+	metrics_changed.emit(_configured_metrics())
+
+
+func set_metrics(next: Array) -> void:
+	metric_ids = _configured_from(next)
+	if _built:
+		_render()
+	metrics_changed.emit(_configured_metrics())
+
+
+## Backwards-compatible segment switch used by older callers and tests.
+func set_segment_visible(name: String, value: bool) -> void:
+	if name == "time":
+		show_info = value
+		if _built:
+			_render()
+		return
+	set_metric_visible(name, value)
+
+
+func segment_visible(name: String) -> bool:
+	if name == "time":
+		return show_info
+	return metric_visible(name)

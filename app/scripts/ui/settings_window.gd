@@ -598,7 +598,12 @@ var _was_disconnected := true
 
 func _ready() -> void:
 	title = "Pet3D 设置"
-	size = Vector2i(720, 560)
+	# 560 px gave the tab strip a 346 px viewport against a 2766 px AI page —
+	# eight scroll screens, and the bottom of most pages was never on screen at
+	# once with its own section heading. The window is taller now because the
+	# content is: a settings page that cannot show one whole group at a time is
+	# a list, not a page.
+	size = Vector2i(860, 760)
 	min_size = size
 	content_scale_size = size
 	content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
@@ -636,8 +641,18 @@ func _ready() -> void:
 	_build_autonomy_page()
 	_build_growth_page()
 	_build_usage_page()
+	# A hairline between the scrolling page and the fixed footer. Without it the
+	# status line reads as the last row of the page — on the rendered window it
+	# sat directly under a row cut by the viewport edge, which makes a clipped
+	# row look like a missing setting.
+	var footer_rule := ColorRect.new()
+	footer_rule.color = Color("2b3646")
+	footer_rule.custom_minimum_size = Vector2(0, 1)
+	footer_rule.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	column.add_child(footer_rule)
 	status = Label.new()
 	status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	status.custom_minimum_size.y = 20
 	column.add_child(status)
 	message = Label.new()
 	message.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -675,6 +690,13 @@ func _page(title: String, node_name: String) -> VBoxContainer:
 	page.name = "Content"
 	page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	page.add_theme_constant_override("separation", 10)
+	# A row that runs exactly to the viewport edge is cut through its middle on
+	# the rendered page, which reads as a broken layout rather than as "scroll
+	# for more". The bottom margin makes the cut land in whitespace, so the last
+	# visible row is whole.
+	var bottom_gap := Control.new()
+	bottom_gap.custom_minimum_size = Vector2(0, 16)
+	page.add_child(bottom_gap)
 	scroll.add_child(page)
 	return page
 
@@ -732,8 +754,25 @@ static func _feature_cards_in(group: String) -> Array:
 	return result
 
 func _build_feature_card(page: VBoxContainer, card: Array) -> void:
+	# A card needs a visible boundary, not just whitespace. On the rendered page
+	# the description of one module ran straight into the title of the next, and
+	# a reader could not tell where one switch ended — the cost line and the
+	# toggle are on the same row, so nothing else marks the boundary either.
+	var frame := PanelContainer.new()
+	var frame_style := StyleBoxFlat.new()
+	frame_style.bg_color = Color("202b3a")
+	frame_style.set_corner_radius_all(6)
+	frame_style.content_margin_left = 10
+	frame_style.content_margin_right = 10
+	frame_style.content_margin_top = 6
+	frame_style.content_margin_bottom = 8
+	frame.add_theme_stylebox_override("panel", frame_style)
+	frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var box := VBoxContainer.new()
+	box.name = "CardBody"
 	box.add_theme_constant_override("separation", 2)
+	frame.add_child(box)
+	page.add_child(frame)
 	var head := HBoxContainer.new()
 	var title := Label.new()
 	title.text = str(card[2])
@@ -759,7 +798,6 @@ func _build_feature_card(page: VBoxContainer, card: Array) -> void:
 	desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	desc.add_theme_color_override("font_color", Color("8b98a8"))
 	box.add_child(desc)
-	page.add_child(box)
 	_feature_checks[str(card[0])] = check
 
 ## The `features.enabled` list the checkboxes currently describe, in card order.
@@ -1152,7 +1190,10 @@ func _build_ai_page() -> void:
 	_section(page, "向量索引")
 	embedding_enabled = CheckButton.new()
 	embedding_enabled.text = "启用向量索引"
-	_row(page, "向量索引", embedding_enabled)
+	# The row label repeats the section heading verbatim if it is left as
+	# 向量索引; the toggle's own text already says what it turns on, so the
+	# label is what the setting *is*, not its name.
+	_row(page, "语义检索", embedding_enabled)
 	embedding_model = LineEdit.new()
 	embedding_model.max_length = 200
 	embedding_model.placeholder_text = "例如 text-embedding-3-small"
@@ -1213,7 +1254,7 @@ func _build_expression_page() -> void:
 	_row(page, "表达", expression_enabled)
 	expression_phrases = CheckButton.new()
 	expression_phrases.text = "启用台词库（仅本地兜底）"
-	expression_phrases.tooltip_text = "关闭后只是不再使用本地台词库；云端主动消息仍会发送。要完全关闭主动消息，请到「主动」页关闭总开关。"
+	expression_phrases.tooltip_text = "关闭后只是不再使用本地台词库；云端主动消息仍会发送。要完全关闭主动消息，请到「自动化与联动」页关闭总开关。"
 	_row(page, "台词库", expression_phrases)
 	expression_tone = OptionButton.new()
 	for tone in EXPRESSION_TONES:
@@ -1239,8 +1280,12 @@ func _build_autonomy_page() -> void:
 	var page := _page("自动化与联动", "AutomationPage")
 	_section(page, "主动行为")
 	autonomy_enabled = CheckButton.new()
-	autonomy_enabled.text = "启用主动行为"
-	_row(page, "主动行为", autonomy_enabled)
+	# The row label repeats the section heading and the toggle's own text if it
+	# stays 主动行为; on the rendered page that read as three lines saying the
+	# same thing. The label says what the switch does to the pet, not what the
+	# switch is called.
+	autonomy_enabled.text = "让桌宠自己开口"
+	_row(page, "主动开口", autonomy_enabled)
 	cloud_proactive = CheckButton.new()
 	cloud_proactive.text = "使用云端生成主动消息"
 	_row(page, "云端主动消息", cloud_proactive)
@@ -1274,14 +1319,17 @@ func _build_autonomy_page() -> void:
 	page.add_child(quiet_row)
 	_section(page, "自主行为")
 	behavior_enabled = CheckButton.new()
-	behavior_enabled.text = "允许自己走动与演动作"
-	_row(page, "自主行为", behavior_enabled)
+	# Same repeat as 主动行为 above: the heading, the row label and the toggle
+	# text all said 自主行为. The row now names the behaviour, the toggle says
+	# what it allows.
+	behavior_enabled.text = "让它自己走动、演动作"
+	_row(page, "走动与动作", behavior_enabled)
 	walk_enabled = CheckButton.new()
 	walk_enabled.text = "允许自主行走"
 	_row(page, "自主行走", walk_enabled)
 	_section(page, "桌面感知")
 	desktop_enabled = CheckButton.new()
-	desktop_enabled.text = "启用桌面感知"
+	desktop_enabled.text = "根据屏幕状态决定何时不说话"
 	_row(page, "桌面感知", desktop_enabled)
 	desktop_idle = _spin(DESKTOP_IDLE_MIN, DESKTOP_IDLE_MAX, 1)
 	_row(page, "空闲判定秒数", desktop_idle)

@@ -1071,8 +1071,10 @@ func _fit_width(plan: Dictionary) -> void:
 	var width := maxi(MIN_WIDTH, int(plan.get("width", MIN_WIDTH)))
 	var height := CAPSULE_HEIGHT + CAPSULE_INSET * 2
 	var old := size
-	if old == Vector2i(width, height):
-		return
+	# No early return on "size already matches the plan": the plan is arithmetic
+	# on the declared samples, while the panel's minimum width is what the real
+	# font and the real spacing need. They disagree by a few pixels, and the row
+	# tail gets clipped by exactly that much. The check below is the authority.
 	var anchor := position.x
 	if work_area.size.x > 0:
 		anchor = anchored_x(position.x, old.x, width,
@@ -1081,6 +1083,21 @@ func _fit_width(plan: Dictionary) -> void:
 	position.x = anchor
 	if work_area.size.x > 0 and work_area.size.y > 0:
 		_clamp_to_work(work_area)
+	# A row wider than the window it is drawn in gets its tail clipped, and the
+	# clipped part is a real reading the user loses. If the panel still reports a
+	# larger minimum width than the window after this, `_fit_width` failed to
+	# account for something the layout needs.
+	var needed := MIN_WIDTH
+	if panel != null:
+		needed = maxi(needed, int(panel.get_combined_minimum_size().x))
+	if needed > size.x:
+		# Grow to what the layout actually needs rather than clip: the measurement
+		# is the authority, this arithmetic is the estimate.
+		size = Vector2i(needed, height)
+		if work_area.size.x > 0:
+			position.x = anchored_x(position.x, size.x, needed,
+				work_area.position.x, work_area.size.x)
+			_clamp_to_work(work_area)
 
 
 # -- status ----------------------------------------------------------------
@@ -1390,11 +1407,19 @@ static func dock_edge_for(rect: Rect2i, work: Rect2i, threshold := DOCK_THRESHOL
 static func strip_rect_for(rect: Rect2i, edge: String, work: Rect2i) -> Rect2i:
 	if work.size.x <= 0 or work.size.y <= 0:
 		return rect
-	if edge == "top":
-		return Rect2i(rect.position.x, work.position.y, rect.size.x, STRIP_THICKNESS)
-	if edge == "bottom":
-		return Rect2i(rect.position.x,
-			work.position.y + work.size.y - STRIP_THICKNESS, rect.size.x, STRIP_THICKNESS)
+	# All four edges collapse to the same short strip. A top/bottom dock used to
+	# keep the capsule's full width, so dragging a wide capsule to the top edge
+	# turned it into a 900 px bar across the desktop — the one direction that did
+	# not look like a docked island at all. The long axis is `STRIP_LENGTH` on
+	# every edge, and the short axis is `STRIP_THICKNESS`.
+	if edge == "top" or edge == "bottom":
+		var length_x := mini(STRIP_LENGTH, work.size.x)
+		var center_x := rect.position.x + int(rect.size.x / 2.0)
+		var x := clampi(center_x - int(length_x / 2.0), work.position.x,
+			maxi(work.position.x, work.position.x + work.size.x - length_x))
+		var strip_y := work.position.y if edge == "top" \
+			else work.position.y + work.size.y - STRIP_THICKNESS
+		return Rect2i(x, strip_y, length_x, STRIP_THICKNESS)
 	if edge == "left" or edge == "right":
 		var length := mini(STRIP_LENGTH, work.size.y)
 		var center_y := rect.position.y + int(rect.size.y / 2.0)

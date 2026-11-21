@@ -49,6 +49,7 @@ func _run() -> void:
 	await _test_segment_composition()
 	await _test_five_states()
 	await _test_width_discipline()
+	await _test_window_fits_its_content()
 	_test_shrink_pipeline()
 	_test_anchored_x()
 	_test_dock_edges()
@@ -318,6 +319,59 @@ func _test_width_discipline() -> void:
 	island.free()
 
 
+## The window must be at least as wide as the layout it holds.
+##
+## On a real 2560 px screen the capsule came out 496 px wide while the row inside
+## it needed 504: the tail of the GPU segment was drawn past the window's right
+## edge and never appeared. The plan is arithmetic on the declared samples; the
+## panel's minimum width is what the real font needs, and the two disagreed by
+## exactly the amount that got clipped.
+##
+## Measured with the real theme font, because the fake one is a fixed-point table
+## and would agree with the arithmetic by construction.
+func _test_window_fits_its_content() -> void:
+	var island := Island.new()
+	var real_measure := func(text: String, font_size: int) -> float:
+		return ThemeDB.fallback_font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT,
+			-1, font_size).x
+	island.measure_text = real_measure
+	island.now_clock = func(): return {"hour": 16, "minute": 23, "weekday": 5}
+	root.add_child(island)
+	await process_frame
+	island.open(Rect2i(0, 0, 2560, 1440))
+	# The four metrics the real capsule was showing when the tail was clipped.
+	island.apply_status({
+		"sampled_at": Time.get_unix_time_from_system(),
+		"metrics": ["cpu", "mem", "network", "gpu"],
+		"segments": {
+			"cpu": {"state": "ok", "text": "2", "max_text": "888"},
+			"mem": {"state": "ok", "text": "68", "max_text": "888"},
+			"network": {"state": "ok", "text": "↓6K ↑1K --",
+				"max_text": "↓1023M ↑1023M 999ms", "latency": 0},
+			"gpu": {"state": "ok", "text": "41", "max_text": "100"},
+		},
+	})
+	await process_frame
+	check(island.panel != null, "the capsule builds its panel")
+	var needed: float = island.panel.get_combined_minimum_size().x
+	check(float(island.size.x) + 0.5 >= needed,
+		"the window (%d px) covers the layout it holds (%.1f px)"
+			% [island.size.x, needed])
+	# Every segment the plan kept must also be inside the window's right edge.
+	# A segment list that "fits" while its nodes stick out is the same defect
+	# wearing a different coat.
+	var right := 0.0
+	for child in island.row.get_children():
+		var control: Control = child
+		if not control.visible:
+			continue
+		right = maxf(right, control.position.x + control.size.x)
+	check(right <= float(island.size.x) + 0.5,
+		"the row's rightmost edge (%.1f) stays inside the window (%d)"
+			% [right, island.size.x])
+	island.free()
+
+
 func _test_shrink_pipeline() -> void:
 	# The primary segment plus three metrics, measured with the fake font.
 	var metrics: Array = []
@@ -435,14 +489,33 @@ func _test_dock_edges() -> void:
 	var top_strip := Island.strip_rect_for(rect, "top", work)
 	check(top_strip.position.y == 0 and top_strip.size.y == Island.STRIP_THICKNESS,
 		"a top dock collapses to a strip on the top edge, got %s" % [top_strip])
-	check(top_strip.size.x == rect.size.x, "the strip keeps the capsule's width")
+	# All four edges collapse to the same short strip. A top dock used to keep
+	# the capsule's full width, which on a wide capsule was a bar across the
+	# desktop rather than a docked island — and it was inconsistent with the
+	# left/right edges, which already used STRIP_LENGTH.
+	check(top_strip.size.x == Island.STRIP_LENGTH,
+		"the top strip takes the same short length as the side ones, got %d" % top_strip.size.x)
+	check(top_strip.position.x == rect.position.x + int(rect.size.x / 2.0)
+		- int(Island.STRIP_LENGTH / 2.0),
+		"the top strip is centred on the capsule it came from, got %d" % top_strip.position.x)
 	var bottom_strip := Island.strip_rect_for(near_bottom, "bottom", work)
 	check(bottom_strip.position.y + bottom_strip.size.y == 1040,
 		"a bottom strip sits against the bottom edge")
+	check(bottom_strip.size.x == Island.STRIP_LENGTH,
+		"the bottom strip is short too, got %d" % bottom_strip.size.x)
 	var left_strip := Island.strip_rect_for(near_left, "left", work)
 	check(left_strip.size.x == Island.STRIP_THICKNESS and left_strip.position.x == 0,
 		"a left dock collapses to a vertical strip")
 	check(left_strip.size.y == Island.STRIP_LENGTH, "the vertical strip has its length")
+	# A strip must never run off the work area: a capsule centred so close to a
+	# corner that half the strip would hang outside gets pushed back in.
+	var corner := Rect2i(0, 0, 20, 44)
+	var corner_strip := Island.strip_rect_for(corner, "top", work)
+	check(corner_strip.position.x == 0,
+		"a capsule at the left edge clamps its strip inside the screen, got %d"
+			% corner_strip.position.x)
+	check(corner_strip.position.x + corner_strip.size.x <= work.size.x,
+		"the clamped strip stays inside the work area, got %s" % [corner_strip])
 	check(Island.strip_rect_for(centre, "none", work) == centre,
 		"an undocked rect is unchanged")
 

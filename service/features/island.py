@@ -27,14 +27,14 @@ CAPABILITY = {
 #: privacy red line forbids.
 FPS_UNAVAILABLE_REASON = ('游戏帧率需要读取前台程序身份，本项目的隐私红线不允许；'
                           '该段暂不采集。')
-GPU_UNAVAILABLE_REASON = '这台机器没有可读的 GPU 引擎计数器。'
 
 
 def _reason_for(metric_id, state):
     """Why a segment has no reading, in the card's words."""
     if state == segments.STATE_UNSUPPORTED:
-        return FPS_UNAVAILABLE_REASON if metric_id == segments.FPS \
-            else GPU_UNAVAILABLE_REASON
+        # Only fps reaches this: it is a declared-but-unfed segment whose gap
+        # is a privacy decision, not a failed reading.
+        return FPS_UNAVAILABLE_REASON
     if state == segments.STATE_ERROR:
         return '读取系统计数器失败。'
     if state == segments.STATE_UNKNOWN:
@@ -52,10 +52,8 @@ def _segment_payload(metric_id, state, value, sampled_at):
             text = segments.format_network_slot(value[0], value[1])
         else:
             text = segments.UNKNOWN_TEXT
-    elif metric_id == segments.FPS:
-        text = segments.format_fps(value)
     else:
-        text = segments.format_percent(value)
+        text = segments.format_fps(value)
     detail = segments.segment_detail(metric_id, state, value, sampled_at,
                                      _reason_for(metric_id, state))
     detail['text'] = text if state == segments.STATE_OK else segments.UNKNOWN_TEXT

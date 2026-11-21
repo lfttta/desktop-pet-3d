@@ -5,9 +5,9 @@ import pytest
 from service.island import segments
 
 
-def test_segment_ids_are_the_five_builtins():
-    assert segments.BUILTIN_SEGMENT_IDS == frozenset({'network', 'cpu', 'mem', 'gpu', 'fps'})
-    assert segments.DEFAULT_METRIC_IDS == ('cpu', 'mem', 'network')
+def test_segment_ids_are_the_surviving_builtins():
+    assert segments.BUILTIN_SEGMENT_IDS == frozenset({'network', 'fps'})
+    assert segments.DEFAULT_METRIC_IDS == ('network',)
     # Time is the primary segment and is deliberately not a metric id: it never
     # folds, and it is not sampled.
     assert 'time' not in segments.BUILTIN_SEGMENT_IDS
@@ -33,9 +33,6 @@ def test_the_network_sample_is_generated_by_the_real_formatter():
 
 def test_every_reading_fits_inside_its_declared_sample():
     """The declared sample is a ceiling: no normal reading may be wider."""
-    for percent in (0, 9, 99, 100, 888):
-        text = segments.format_percent(percent).rstrip('%')
-        assert len(text) <= len(segments.MAX_TEXT['cpu']), percent
     for frames in (0, 30, 60, 144, 240, 9999):
         assert len(segments.format_fps(frames)) <= len(segments.MAX_TEXT['fps']), frames
     worst = segments.format_network_slot(1023 * 1024 ** 2, 1023 * 1024 ** 2, 999.0)
@@ -43,15 +40,6 @@ def test_every_reading_fits_inside_its_declared_sample():
     typical = segments.format_network_slot(12400, 350000, 23)
     assert len(typical) <= len(worst)
     assert len(str(typical)) == len(str(worst)), 'slots are fixed width'
-
-
-@pytest.mark.parametrize('value, expected', [
-    (0, '0%'), (0.0, '0%'), (61.4, '61%'), (61.6, '62%'),
-    (999, '999%'), (-1, '-1%'), (None, '--'), ('x', '--'),
-    (True, '--'), (float('nan'), '--'), (float('inf'), '--'),
-])
-def test_percent_formatting(value, expected):
-    assert segments.format_percent(value) == expected
 
 
 @pytest.mark.parametrize('value, expected', [
@@ -118,9 +106,8 @@ def test_only_ok_shows_a_reading():
 
 
 def test_the_placeholder_never_becomes_a_fake_zero():
-    """``--`` is the one fallback, and it is not ``0%``."""
+    """``--`` is the one fallback, and it is not a fabricated reading."""
     assert segments.state_text(segments.STATE_SAMPLING, None) == '--'
-    assert segments.format_percent(None) == '--'
     assert '0' not in segments.UNKNOWN_TEXT
 
 
@@ -128,50 +115,15 @@ def test_the_placeholder_never_becomes_a_fake_zero():
 
 
 @pytest.mark.parametrize('metric, value, previous, expected', [
-    ('cpu', 10, '', ''),
-    ('cpu', 79.9, '', ''),
-    ('cpu', 80, '', 'warn'),
-    ('cpu', 92, '', 'crit'),
-    ('cpu', 100, '', 'crit'),
-    ('mem', 84.9, '', ''),
-    ('mem', 85, '', 'warn'),
-    ('mem', 95, '', 'crit'),
-    # No declared thresholds: network, gpu and fps never colour.
+    # No declared thresholds: network and fps never colour.
     ('network', 999, '', ''),
-    ('gpu', 100, '', ''),
     ('fps', 240, '', ''),
     # Unusable readings fall through to no alert.
-    ('cpu', None, '', ''),
-    ('cpu', float('nan'), '', ''),
+    ('network', None, '', ''),
+    ('network', float('nan'), '', ''),
 ])
 def test_alert_levels(metric, value, previous, expected):
     assert segments.alert_severity(metric, value, previous) == expected
-
-
-def test_hysteresis_holds_a_raised_level():
-    """79/80 oscillation must not flicker: dropping below 80 keeps ``warn``."""
-    assert segments.alert_severity('cpu', 80, '') == 'warn'
-    assert segments.alert_severity('cpu', 79.5, 'warn') == 'warn'
-    assert segments.alert_severity('cpu', 77.5, 'warn') == 'warn'
-    assert segments.alert_severity('cpu', 76.9, 'warn') == ''
-
-
-def test_hysteresis_releases_crit_only_below_89():
-    assert segments.alert_severity('cpu', 89.5, 'crit') == 'crit'
-    assert segments.alert_severity('cpu', 89, 'crit') == 'crit'
-    assert segments.alert_severity('cpu', 88.9, 'crit') == 'warn'
-
-
-def test_a_higher_reading_raises_the_level_immediately():
-    """Hysteresis delays releases, never raises."""
-    assert segments.alert_severity('cpu', 92, '') == 'crit'
-    assert segments.alert_severity('cpu', 85, 'warn') == 'warn'
-    assert segments.alert_severity('mem', 96, 'warn') == 'crit'
-
-
-def test_an_unusable_previous_level_is_ignored():
-    assert segments.alert_severity('cpu', 79, 'bogus') == ''
-    assert segments.alert_severity('cpu', 78, None) == ''
 
 
 def test_highest_severity_orders_its_inputs():
@@ -185,14 +137,14 @@ def test_highest_severity_orders_its_inputs():
 
 
 @pytest.mark.parametrize('value, expected', [
-    (['cpu', 'mem'], ('cpu', 'mem')),
-    (['network', 'cpu', 'network'], ('network', 'cpu')),
-    (['cpu', 'bogus', 'gpu'], ('cpu', 'gpu')),
+    (['network', 'fps'], ('network', 'fps')),
+    (['fps', 'network', 'fps'], ('fps', 'network')),
+    (['network', 'bogus'], ('network',)),
     (['bogus'], ()),
     ([], ()),
-    ('cpu', ('cpu', 'mem', 'network')),
-    (None, ('cpu', 'mem', 'network')),
-    ({'cpu': True}, ('cpu', 'mem', 'network')),
+    ('network', ('network',)),
+    (None, ('network',)),
+    ({'network': True}, ('network',)),
 ])
 def test_metric_ids_are_normalized(value, expected):
     assert segments.normalize_metric_ids(value) == expected
@@ -205,27 +157,21 @@ def test_an_unknown_id_is_dropped_not_kept():
 
 
 def test_segment_detail_carries_its_sample_and_label():
-    detail = segments.segment_detail('cpu', segments.STATE_OK, 42.0, sampled_at=100.0)
-    assert detail['id'] == 'cpu'
+    detail = segments.segment_detail('network', segments.STATE_OK,
+                                     (1024.0, 512.0), sampled_at=100.0)
+    assert detail['id'] == 'network'
     assert detail['state'] == 'ok'
-    assert detail['value'] == 42.0
-    assert detail['max_text'] == '888'
-    assert detail['label'] == 'CPU'
+    assert detail['value'] == (1024.0, 512.0)
+    assert detail['max_text'] == segments.MAX_TEXT['network']
+    assert detail['label'] == ''
     assert detail['sampled_at'] == 100.0
-    # 42 is below the warn line.
+    # Network has no declared threshold, so it never colours.
     assert detail['severity'] == ''
-
-
-def test_a_warned_reading_gets_its_severity_in_the_detail():
-    detail = segments.segment_detail('cpu', segments.STATE_OK, 85.0)
-    assert detail['severity'] == 'warn'
-    detail = segments.segment_detail('mem', segments.STATE_OK, 96.0)
-    assert detail['severity'] == 'crit'
 
 
 def test_a_missing_reading_has_no_severity_and_no_value():
-    detail = segments.segment_detail('gpu', segments.STATE_UNSUPPORTED, None,
-                                     reason='这台机器没有 GPU 计数器')
+    detail = segments.segment_detail('fps', segments.STATE_UNSUPPORTED, None,
+                                     reason='游戏帧率需要读取前台程序身份')
     assert detail['value'] is None
     assert detail['severity'] == ''
-    assert detail['reason'] == '这台机器没有 GPU 计数器'
+    assert detail['reason'] == '游戏帧率需要读取前台程序身份'

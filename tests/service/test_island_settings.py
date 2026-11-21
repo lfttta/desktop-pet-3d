@@ -17,12 +17,19 @@ def test_the_defaults_cover_every_switch_a_user_can_flip():
         assert key in ISLAND_DEFAULTS, key
     assert ISLAND_DEFAULTS['info_mode'] in ISLAND_INFO_MODES
     assert ISLAND_DEFAULTS['click_action'] in ISLAND_CLICK_ACTIONS
-    assert ISLAND_DEFAULTS['metrics'] == ['cpu', 'mem', 'network', 'gpu']
+    assert ISLAND_DEFAULTS['metrics'] == ['network']
 
 
-def test_the_optional_behaviours_default_to_on():
-    """A fresh install should look and behave like the documented island."""
-    assert ISLAND_DEFAULTS['hover_feedback'] is True
+def test_the_optional_behaviours_default_the_way_they_were_documented():
+    """A fresh install should look and behave like the documented island.
+
+    `hover_feedback` is the exception and it is deliberate: the capsule is
+    always-on-top at the top of the screen, so the pointer crosses it on the way
+    to everything else, and a slab that grows and shifts under a passing cursor
+    reads as the island fleeing the mouse. It ships off; anyone who wants the
+    acknowledgement can switch it on.
+    """
+    assert ISLAND_DEFAULTS['hover_feedback'] is False
     assert ISLAND_DEFAULTS['card_enabled'] is True
 
 
@@ -91,15 +98,15 @@ def test_an_empty_metric_list_is_legal(tmp_path):
 def test_the_metric_list_keeps_its_order(tmp_path):
     """Order is display order, so it must survive a round trip unchanged."""
     store = SettingsStore(tmp_path)
-    saved = store.update({'island': {'metrics': ['gpu', 'cpu', 'network']}})
-    assert saved['island']['metrics'] == ['gpu', 'cpu', 'network']
+    saved = store.update({'island': {'metrics': ['fps', 'network']}})
+    assert saved['island']['metrics'] == ['fps', 'network']
 
 
 @pytest.mark.parametrize('patch', [
-    {'metrics': ['cpu', 'battery']},
-    {'metrics': ['cpu', 'cpu'] * 3},
-    {'metrics': 'cpu'},
-    {'metrics': ['cpu', 'mem', 'network', 'gpu', 'fps', 'cpu']},
+    {'metrics': ['network', 'battery']},
+    {'metrics': ['network', 'network'] * 3},
+    {'metrics': 'network'},
+    {'metrics': ['network', 'fps', 'network', 'fps', 'network', 'fps']},
 ])
 def test_a_bad_metric_list_is_rejected(patch):
     with pytest.raises(ValidationError):

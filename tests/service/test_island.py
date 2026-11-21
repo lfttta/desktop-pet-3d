@@ -58,8 +58,8 @@ class ScriptedBackend:
         self.closed += 1
 
 
-def reading(cpu=None, mem=None, net=None, gpu=None):
-    return {'cpu': cpu, 'mem': mem, 'net': net, 'gpu': gpu}
+def reading(net=None):
+    return {'net': net}
 
 
 def make_sampler(readings, interval=0.0, lease=5.0):
@@ -104,75 +104,6 @@ def test_the_interface_struct_matches_the_sdk_layout():
     assert metrics._MibIfRow2.OutOctets.offset == 1280
     assert metrics._MibIfRow2.InterfaceAndOperStatusFlags.offset == 1152
     assert metrics._MibIfRow2.OperStatus.offset == 1156
-
-
-def test_the_gpu_counter_path_is_the_english_one():
-    """Windows resolves English counter names on every locale.
-
-    The localised name would work only on a Chinese install.
-    """
-    assert metrics.GPU_COUNTER_PATH == r'\GPU Engine(*)\Utilization Percentage'
-
-
-# -- cpu -------------------------------------------------------------------
-
-
-def test_cpu_needs_two_readings_and_the_first_is_sampling():
-    s, _, _ = make_sampler([reading(cpu=(100, 200))])
-    state, value = s.reading()['cpu']
-    assert state == segments.STATE_SAMPLING
-    assert value is None
-
-
-def test_cpu_percent_uses_kernel_plus_user_minus_idle():
-    assert metrics.cpu_percent((100, 200), (150, 350)) == pytest.approx(75.0)
-    assert metrics.cpu_percent(None, (150, 350)) is None
-    assert metrics.cpu_percent((100, 200), (100, 200)) is None
-
-
-def test_a_failed_cpu_reading_is_an_error_not_a_fake_zero():
-    s, _, _ = make_sampler([reading(cpu=(100, 200)), reading(cpu=None)])
-    s.reading()
-    state, value = s.reading()['cpu']
-    assert state == segments.STATE_ERROR
-    assert value is None
-
-
-def test_cpu_reports_a_real_zero_only_when_the_delta_is_zero():
-    """A zero delta is a real measurement and stays 0.0, not ``--``.
-
-    ``interval=1.0`` keeps the second call from taking a fresh reading: with a
-    zero interval each call consumes one queued reading, which is how the first
-    two calls here would both be ``sampling``.
-    """
-    clock = FakeClock()
-    backend = ScriptedBackend([reading(cpu=(100, 100)), reading(cpu=(200, 100))])
-    s = sampler.IslandSampler(backend=backend, clock=clock, interval=1.0)
-    s.reading()
-    clock.advance(1.0)
-    state, value = s.reading()['cpu']
-    assert state == segments.STATE_OK
-    assert value == 0.0
-
-
-# -- memory ----------------------------------------------------------------
-
-
-@pytest.mark.parametrize('mem', [61, 61.0, 0, 100])
-def test_memory_readings_are_accepted(mem):
-    s, _, _ = make_sampler([reading(mem=mem)])
-    state, value = s.reading()['mem']
-    assert state == segments.STATE_OK
-    assert value == float(mem)
-
-
-@pytest.mark.parametrize('mem', [None, 'oops', -1, 101, float('nan'),
-                                 float('inf'), True, [1]])
-def test_unusable_memory_readings_are_errors(mem):
-    s, _, _ = make_sampler([reading(mem=mem)])
-    state, value = s.reading()['mem']
-    assert state == segments.STATE_ERROR
-    assert value is None
 
 
 # -- network ---------------------------------------------------------------
@@ -239,148 +170,6 @@ def test_a_failed_network_reading_drops_its_baseline():
     assert s.reading()['network'][0] == segments.STATE_SAMPLING
 
 
-# -- gpu -------------------------------------------------------------------
-
-
-@pytest.mark.parametrize('name, key', [
-    ('pid_1234_luid_0x00000000_0x0000E016_phys_0_eng_0_engtype_3D',
-     ('0x00000000_0x0000E016', '0', '0')),
-    ('pid_99_luid_0x00000000_0x00012147_phys_1_eng_12_engtype_Copy',
-     ('0x00000000_0x00012147', '1', '12')),
-    ('pid_7_luid_0x00000000_0x0000E016_phys_0_eng_5_engtype_VideoDecode',
-     ('0x00000000_0x0000E016', '0', '5')),
-])
-def test_gpu_instance_names_parse(name, key):
-    """Both LUID halves identify the adapter, so they stay joined in one key."""
-    assert metrics.parse_gpu_instance(name) == key
-
-
-@pytest.mark.parametrize('name', [
-    '', 'system', 'gpu_engine', None, 42,
-    'pid_1_luid_0x0_phys_0_eng_0',  # no engtype
-    'pid_1_luid_0x0_eng_0_engtype_3D',  # no phys
-])
-def test_an_unparseable_gpu_instance_is_skipped(name):
-    assert metrics.parse_gpu_instance(name) is None
-
-
-def test_gpu_sums_across_pids_for_the_same_engine():
-    """Every process reports its own share of one physical engine."""
-    items = [
-        ('pid_1_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 10.0),
-        ('pid_2_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 15.0),
-    ]
-    engines, adapters = metrics.group_gpu_engines(items)
-    assert engines[('0xA_0xB', '0', '0')] == pytest.approx(25.0)
-    # One adapter, one engine: the peak is the engine total.
-    assert adapters['0xA_0xB'] == pytest.approx(25.0)
-
-
-def test_gpu_takes_the_busiest_engine_not_the_sum_of_engines():
-    """A GPU rendering on one engine and copying on another is as busy as its
-    busiest engine — summing engines would double-count a real card."""
-    items = [
-        ('pid_1_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 40.0),
-        ('pid_1_luid_0xA_0xB_phys_0_eng_1_engtype_Copy', 30.0),
-    ]
-    engines, adapters = metrics.group_gpu_engines(items)
-    assert adapters['0xA_0xB'] == pytest.approx(40.0)
-    assert metrics.gpu_percent(items) == pytest.approx(40.0)
-
-
-def test_gpu_picks_the_busiest_adapter():
-    items = [
-        ('pid_1_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 10.0),
-        ('pid_1_luid_0xC_0xD_phys_0_eng_0_engtype_3D', 70.0),
-    ]
-    assert metrics.gpu_percent(items) == pytest.approx(70.0)
-
-
-def test_gpu_engine_totals_are_clamped_to_one_hundred():
-    """Several processes can each report 60% of the same engine."""
-    items = [
-        ('pid_1_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 60.0),
-        ('pid_2_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 60.0),
-    ]
-    _engines, adapters = metrics.group_gpu_engines(items)
-    assert adapters['0xA_0xB'] == pytest.approx(100.0)
-
-
-@pytest.mark.parametrize('value', [float('nan'), float('inf'), float('-inf'),
-                                   None, 'x', True, [1]])
-def test_a_non_finite_gpu_reading_is_skipped_not_counted_as_zero(value):
-    items = [('pid_1_luid_0xA_0xB_phys_0_eng_0_engtype_3D', value),
-             ('pid_2_luid_0xA_0xB_phys_0_eng_0_engtype_3D', 20.0)]
-    assert metrics.gpu_percent(items) == pytest.approx(20.0)
-
-
-def test_gpu_with_no_readable_instance_is_missing_not_zero():
-    assert metrics.gpu_percent([]) is None
-    assert metrics.gpu_percent([('bogus', 1.0)]) is None
-
-
-def test_the_first_gpu_reading_is_sampling():
-    """A percentage counter has no value until collected twice."""
-    s, _, _ = make_sampler([reading(gpu=None)])
-    state, value = s.reading()['gpu']
-    assert state == segments.STATE_SAMPLING
-    assert value is None
-
-
-def test_gpu_reports_a_real_reading():
-    s, _, _ = make_sampler([reading(gpu=42.0)])
-    state, value = s.reading()['gpu']
-    assert state == segments.STATE_OK
-    assert value == 42.0
-
-
-def test_gpu_reports_a_real_zero_when_the_card_is_idle():
-    s, _, _ = make_sampler([reading(gpu=0.0)])
-    state, value = s.reading()['gpu']
-    assert state == segments.STATE_OK
-    assert value == 0.0
-
-
-def test_an_unsupported_gpu_is_unsupported_and_takes_no_space():
-    s, _, _ = make_sampler([reading(gpu=sampler.UNSUPPORTED)])
-    state, value = s.reading()['gpu']
-    assert state == segments.STATE_UNSUPPORTED
-    assert value is None
-
-
-def test_an_unsupported_gpu_stays_unsupported_across_samples():
-    """A capability answer must not decay back into "still sampling"."""
-    s, _, _ = make_sampler([reading(gpu=sampler.UNSUPPORTED),
-                            reading(gpu=sampler.UNSUPPORTED)])
-    s.reading()
-    assert s.reading()['gpu'][0] == segments.STATE_UNSUPPORTED
-
-
-def test_a_non_windows_platform_reports_gpu_as_unsupported():
-    """The capability is absent there, which is not the same as "no reading yet".
-
-    Without this the segment sits on ``--`` for the life of the process on a
-    machine that will never produce a number, instead of being dropped with its
-    reason shown in the card.
-    """
-    backend = metrics.WindowsMetricsBackend()
-    monkeypatched = {'platform': 'linux'}
-    original = metrics.sys.platform
-    metrics.sys.platform = 'linux'
-    try:
-        raw = backend._read()
-    finally:
-        metrics.sys.platform = original
-    assert isinstance(raw, dict)
-    assert raw['gpu'] == metrics.GPU_UNSUPPORTED
-    assert raw['cpu'] is None and raw['mem'] is None and raw['net'] is None
-
-
-def test_the_sampler_and_the_backend_agree_on_the_word():
-    """Two modules spelling "unsupported" differently would be a silent bug."""
-    assert sampler.UNSUPPORTED == metrics.GPU_UNSUPPORTED
-
-
 # -- degradation -----------------------------------------------------------
 
 
@@ -400,17 +189,8 @@ def test_a_payload_that_is_not_a_dict_degrades_to_unknown(payload):
         assert value is None, metric_id
 
 
-def test_a_single_broken_metric_does_not_poison_the_others():
-    s, _, _ = make_sampler([reading(cpu=None, mem=42, net=None, gpu=30)])
-    snapshot = s.reading()
-    assert snapshot['cpu'][0] == segments.STATE_ERROR
-    assert snapshot['mem'] == (segments.STATE_OK, 42.0)
-    assert snapshot['network'][0] == segments.STATE_ERROR
-    assert snapshot['gpu'] == (segments.STATE_OK, 30.0)
-
-
 def test_a_closed_sampler_stops_reading_and_releases_its_backend():
-    backend = ScriptedBackend([reading(cpu=(10, 20), mem=50, net={1: (0, 0)})])
+    backend = ScriptedBackend([reading(net={1: (0, 0)})])
     s = sampler.IslandSampler(backend=backend, clock=FakeClock())
     s.reading()
     assert backend.calls == 1
@@ -439,8 +219,8 @@ def test_the_sampler_is_created_lazily_and_cached_on_the_store(tmp_path):
 def test_a_second_poll_inside_the_interval_reuses_the_reading():
     clock = FakeClock()
     backend = ScriptedBackend([
-        reading(cpu=(0, 0), mem=10, net={1: (0, 0)}, gpu=5),
-        reading(cpu=(10, 20), mem=20, net={1: (10, 10)}, gpu=9),
+        reading(net={1: (0, 0)}),
+        reading(net={1: (10, 10)}),
     ])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=1.0)
     s.reading()
@@ -466,7 +246,7 @@ def test_no_request_leaves_the_tick_hook_without_a_sampler(tmp_path, monkeypatch
 
 def test_the_tick_samples_once_the_app_has_subscribed():
     clock = FakeClock()
-    backend = ScriptedBackend([reading(mem=10), reading(mem=20)])
+    backend = ScriptedBackend([reading(net={1: (0, 0)}), reading(net={1: (10, 10)})])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=0.0)
     s.reading()
     assert backend.calls == 1
@@ -477,7 +257,7 @@ def test_the_tick_samples_once_the_app_has_subscribed():
 
 def test_the_tick_stops_sampling_when_the_lease_expires():
     clock = FakeClock()
-    backend = ScriptedBackend([reading(mem=10), reading(mem=20)])
+    backend = ScriptedBackend([reading(net={1: (0, 0)}), reading(net={1: (10, 10)})])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=0.0, lease=5.0)
     s.reading()
     assert backend.calls == 1
@@ -491,7 +271,7 @@ def test_the_tick_stops_sampling_when_the_lease_expires():
 
 def test_the_tick_respects_the_sample_interval():
     clock = FakeClock()
-    backend = ScriptedBackend([reading(mem=10), reading(mem=20)])
+    backend = ScriptedBackend([reading(net={1: (0, 0)}), reading(net={1: (10, 10)})])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=1.0, lease=5.0)
     s.reading()
     clock.advance(0.5)
@@ -502,35 +282,41 @@ def test_the_tick_respects_the_sample_interval():
 def test_a_caller_cannot_mutate_the_cached_state():
     """The snapshot is a fresh dict; mutating it must not reach the sampler."""
     clock = FakeClock()
-    backend = ScriptedBackend([reading(cpu=(0, 0), mem=42, net={1: (0, 0)})])
+    backend = ScriptedBackend([reading(net={1: (0, 0)}),
+                               reading(net={1: (2048, 1024)})])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=1.0)
-    first = s.reading()
-    first['mem'] = (segments.STATE_ERROR, None)
-    first.clear()
+    s.reading()
+    clock.advance(1.0)
+    second = s.reading()
+    second['network'] = (segments.STATE_ERROR, None)
+    second.clear()
     # Re-read without advancing the clock: the cached reading is reused.
     again = s.reading()
-    assert again['mem'] == (segments.STATE_OK, 42.0)
+    assert again['network'] == (segments.STATE_OK, (2048.0, 1024.0))
 
 
 def test_a_caller_cannot_mutate_the_cached_value_tuple():
     """The value half is an immutable tuple, so it cannot be edited in place."""
     clock = FakeClock()
-    backend = ScriptedBackend([reading(cpu=(0, 0), mem=42, net={1: (0, 0)})])
+    backend = ScriptedBackend([reading(net={1: (0, 0)}),
+                               reading(net={1: (2048, 1024)})])
     s = sampler.IslandSampler(backend=backend, clock=clock, interval=1.0)
-    state, value = s.reading()['mem']
+    s.reading()
+    clock.advance(1.0)
+    state, value = s.reading()['network']
     try:
         value[0] = 'nope'
     except TypeError:
         pass
-    assert s.reading()['mem'][1] == 42.0
+    assert s.reading()['network'][1] == (2048.0, 1024.0)
 
 
 def test_unusable_now_falls_back_to_the_injected_clock():
     clock = FakeClock()
-    s = sampler.IslandSampler(backend=ScriptedBackend([reading(mem=10)]),
+    s = sampler.IslandSampler(backend=ScriptedBackend([reading(net={1: (0, 0)})]),
                               clock=clock, interval=0.0)
     result = s.reading('not-a-number')
-    assert result['mem'][0] == segments.STATE_OK
+    assert result['network'][0] == segments.STATE_SAMPLING
 
 
 # -- the command -----------------------------------------------------------
@@ -544,9 +330,7 @@ def test_island_status_is_registered_and_advertised():
 
 def test_the_payload_carries_every_segment_with_its_state(tmp_path):
     store = SettingsStore(tmp_path)
-    store.island_backend = ScriptedBackend([
-        reading(cpu=(0, 0), mem=61, net={1: (0, 0)}, gpu=12),
-    ])
+    store.island_backend = ScriptedBackend([reading(net={1: (0, 0)})])
     payload = island_feature.status({}, store, None)[1]
     assert payload['sampled_at'] > 0
     for metric_id in segments.BUILTIN_SEGMENT_IDS:
@@ -559,7 +343,7 @@ def test_the_payload_carries_every_segment_with_its_state(tmp_path):
 
 def test_a_metric_that_failed_shows_the_placeholder_not_a_zero(tmp_path):
     store = SettingsStore(tmp_path)
-    store.island_backend = ScriptedBackend([reading(cpu=None, mem=None, net=None, gpu=None)])
+    store.island_backend = ScriptedBackend([reading(net=None)])
     payload = island_feature.status({}, store, None)[1]
     for metric_id in segments.BUILTIN_SEGMENT_IDS:
         entry = payload['segments'][metric_id]
@@ -569,11 +353,16 @@ def test_a_metric_that_failed_shows_the_placeholder_not_a_zero(tmp_path):
 
 def test_a_good_reading_shows_its_formatted_text(tmp_path):
     store = SettingsStore(tmp_path)
-    store.island_backend = ScriptedBackend([reading(mem=61, gpu=42)])
+    clock = FakeClock()
+    store.island_sampler = sampler.IslandSampler(
+        backend=ScriptedBackend([reading(net={1: (0, 0)}),
+                                 reading(net={1: (2048, 1024)})]),
+        clock=clock, interval=1.0)
+    island_feature.status({}, store, None)[1]
+    clock.advance(2.0)
     payload = island_feature.status({}, store, None)[1]
-    assert payload['segments']['mem']['text'] == '61%'
-    assert payload['segments']['mem']['state'] == 'ok'
-    assert payload['segments']['gpu']['text'] == '42%'
+    assert payload['segments']['network']['state'] == 'ok'
+    assert payload['segments']['network']['text'] == '↓   1K ↑ 512B    --'
 
 
 def test_the_network_segment_is_a_fixed_width_slot(tmp_path):
@@ -596,14 +385,14 @@ def test_the_fps_segment_is_reported_as_unavailable_with_its_reason(tmp_path):
 
 def test_the_configured_order_decides_which_segments_are_enabled(tmp_path):
     store = SettingsStore(tmp_path)
-    store.update({'island': {'metrics': ['cpu', 'gpu']}})
-    store.island_backend = ScriptedBackend([reading(cpu=(0, 0), mem=50)])
+    store.update({'island': {'metrics': ['network']}})
+    store.island_backend = ScriptedBackend([reading(net={1: (0, 0)})])
     payload = island_feature.status({}, store, None)[1]
-    assert payload['metrics'] == ['cpu', 'gpu']
-    assert payload['segments']['cpu']['enabled'] is True
-    assert payload['segments']['mem']['enabled'] is False
+    assert payload['metrics'] == ['network']
+    assert payload['segments']['network']['enabled'] is True
+    assert payload['segments']['fps']['enabled'] is False
     # A disabled segment is still reported, so the card can list it.
-    assert 'mem' in payload['segments']
+    assert 'fps' in payload['segments']
 
 
 def test_the_capability_table_matches_the_command_table():
@@ -619,5 +408,5 @@ def test_island_status_degrades_without_a_working_backend(tmp_path, monkeypatch)
 
     store.island_backend = Broken()
     payload = island_feature.status({}, store, None)[1]
-    assert payload['segments']['cpu']['state'] == segments.STATE_UNKNOWN
+    assert payload['segments']['network']['state'] == segments.STATE_UNKNOWN
     assert payload['sampled_at'] >= 0.0

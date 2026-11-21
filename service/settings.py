@@ -272,15 +272,22 @@ ISLAND_DEFAULTS = {
     'dock_edge': 'none',
     # Hover feedback: the capsule grows slightly under the pointer. Off means it
     # stays perfectly still, which some users prefer for an ambient surface.
-    'hover_feedback': True,
+    #
+    # Off by default. The capsule is `always_on_top` at the top of the screen, so
+    # the pointer crosses it constantly on the way to something else, and a
+    # surface that grows and shifts under a passing cursor reads as the island
+    # fleeing the mouse rather than as acknowledgement. Anyone who wants the
+    # acknowledgement can switch it on.
+    'hover_feedback': False,
     # Whether a click can open the detail card. Off leaves `click_action` to do
     # the only thing a click does, which is what someone who finds the card
     # intrusive wants.
     'card_enabled': True,
     # The metric segments the capsule shows, in display order. The tail folds
     # into `+N` when the capsule runs out of room, so the order is also the
-    # user's priority order.
-    'metrics': ['cpu', 'mem', 'network', 'gpu'],
+    # user's priority order. Only network throughput is sampled; `fps` is a
+    # declared placeholder the privacy red line never feeds.
+    'metrics': ['network'],
     # Appearance. `opacity` scales the background only; the keyline, the divider
     # and the alert colours stay opaque so the capsule keeps a readable edge.
     'style': ISLAND_STYLES[0],

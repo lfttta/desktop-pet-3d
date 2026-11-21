@@ -21,10 +21,6 @@ from . import metrics, segments
 SAMPLE_INTERVAL_SECONDS = 1.0
 SUBSCRIBER_LEASE_SECONDS = 5.0
 
-#: Raw backend value meaning "this machine has no such counter at all". Re-exported
-#: from :mod:`metrics` so the two modules cannot drift apart on the spelling.
-UNSUPPORTED = metrics.GPU_UNSUPPORTED
-
 
 def _pair(value):
     """Two non-negative integers, or ``None``."""
@@ -56,21 +52,6 @@ def _octet_table(value):
     return table
 
 
-def _percent(value):
-    """Finite 0..100 reading, or ``None``."""
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if number != number or number in (float('inf'), float('-inf')):
-        return None
-    if not 0.0 <= number <= 100.0:
-        return None
-    return number
-
-
 class IslandSampler:
     """Interval-limited reader that reports one state per metric.
 
@@ -92,7 +73,6 @@ class IslandSampler:
         self._sampled_at = 0.0
         self._last_sample = None
         self._last_subscription = None
-        self._previous_cpu = None
         self._previous_net = None
         self._closed = False
 
@@ -139,7 +119,6 @@ class IslandSampler:
                 close()
             except Exception:
                 pass
-        self._previous_cpu = None
         self._previous_net = None
         self._states = {}
         self._values = {}
@@ -189,43 +168,13 @@ class IslandSampler:
             for metric_id in segments.BUILTIN_SEGMENT_IDS:
                 self._states[metric_id] = segments.STATE_UNKNOWN
                 self._values[metric_id] = None
-            self._previous_cpu = None
             self._previous_net = None
             self._sampled_at = moment
             self._last_sample = moment
             return
-        self._sample_cpu(raw.get('cpu'))
-        self._sample_mem(raw.get('mem'))
         self._sample_net(raw.get('net'), moment)
-        self._sample_gpu(raw.get('gpu'))
         self._sampled_at = moment
         self._last_sample = moment
-
-    def _sample_cpu(self, value):
-        counters = _pair(value)
-        if counters is None:
-            self._previous_cpu = None
-            self._set(segments.CPU, segments.STATE_ERROR, None)
-            return
-        previous = self._previous_cpu
-        self._previous_cpu = counters
-        if previous is None:
-            # One reading is not a rate: report "still sampling", never 0%.
-            self._set(segments.CPU, segments.STATE_SAMPLING, None)
-            return
-        percent = metrics.cpu_percent(previous, counters)
-        if percent is None:
-            self._previous_cpu = None
-            self._set(segments.CPU, segments.STATE_ERROR, None)
-            return
-        self._set(segments.CPU, segments.STATE_OK, round(percent, 1))
-
-    def _sample_mem(self, value):
-        percent = _percent(value)
-        if percent is None:
-            self._set(segments.MEM, segments.STATE_ERROR, None)
-            return
-        self._set(segments.MEM, segments.STATE_OK, percent)
 
     def _sample_net(self, value, moment):
         table = _octet_table(value)
@@ -246,24 +195,6 @@ class IslandSampler:
             return
         self._set(segments.NETWORK, segments.STATE_OK,
                   (round(rates[0], 1), round(rates[1], 1)))
-
-    def _sample_gpu(self, value):
-        if value == UNSUPPORTED:
-            # A static capability: this machine has no GPU counters. The
-            # segment takes no space and the card explains why.
-            self._set(segments.GPU, segments.STATE_UNSUPPORTED, None)
-            return
-        percent = _percent(value)
-        if percent is None:
-            # A percentage counter has no value until it has been collected
-            # twice; that is "not yet", not "zero" and not a failure.
-            previous_state = self._states.get(segments.GPU)
-            state = (segments.STATE_UNKNOWN
-                     if previous_state == segments.STATE_OK
-                     else segments.STATE_SAMPLING)
-            self._set(segments.GPU, state, None)
-            return
-        self._set(segments.GPU, segments.STATE_OK, round(percent, 1))
 
     def _set(self, metric_id, state, value):
         self._states[metric_id] = state

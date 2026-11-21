@@ -1,30 +1,16 @@
 """Win32 counter collection for the island, standard library only.
 
-Three classes of signal are collected: processor time, physical memory load,
-interface octet counters, and GPU engine utilisation. Window titles, process
-names, screen contents, keyboard content and mouse content are never read.
+The one signal collected is interface octet counters, from which the sampler
+derives network throughput. Window titles, process names, screen contents,
+keyboard content and mouse content are never read.
 
-Every Win32 access is lazy and wrapped: an unsupported platform, a failing
-probe or a partial reading yields ``None`` for that metric instead of an
-exception, so one broken counter degrades only its own segment.
-
-GPU specifics
-    ``\\GPU Engine(*)\\Utilization Percentage`` reports one instance per
-    (pid, adapter, physical engine, engine type). Summing every instance
-    double-counts the same engine once per process, so the readings are grouped
-    by ``(luid, phys, eng)`` across pids, then the busiest engine per adapter is
-    taken, then clamped to 0..100 (the reference implementation's accounting,
-    re-implemented here). A percentage counter also has no value until it has
-    been collected twice; the first read after one collection fails with
-    ``PDH_CSTATUS_INVALID_DATA`` and is reported as a missing reading rather
-    than a zero.
+Every Win32 access is lazy and wrapped: an unsupported platform or a failing
+probe yields ``None`` for that reading instead of an exception, so a broken
+counter degrades only its own segment.
 """
 
 import ctypes
 import sys
-import time
-
-from . import segments
 
 # GetIfTable2 reports 64-bit octet counters; the mask only matters for a
 # theoretical wrap, unlike GetIfTable's 32-bit DWORDs which wrap in about 34
@@ -52,27 +38,7 @@ _MIB_IF_ROW2_OFFSET = 8
 _MAX_INTERFACE_ROWS = 4096
 _MAX_INTERFACE_STRING = 257
 
-# PDH formatting / status codes.
-PDH_FMT_DOUBLE = 0x00000200
-PDH_MORE_DATA = 0x800007D2
-ERROR_SUCCESS = 0
-
-# The English counter path. Windows resolves English names on every locale, so
-# this is the one path worth hard-coding; the localised name would break on a
-# system running any other language.
-GPU_COUNTER_PATH = r'\GPU Engine(*)\Utilization Percentage'
-#: Instance names look like
-#: ``pid_1234_luid_0x00000000_0x0000E016_phys_0_eng_0_engtype_3D``.
-_LUID_TAG = '_luid_'
-_PHYS_TAG = '_phys_'
-_ENG_TAG = '_eng_'
-_ENGTYPE_TAG = '_engtype_'
-
 UNKNOWN = 'unknown'
-#: The backend's answer for "this machine has no such counter at all", as opposed
-#: to ``None`` which means "this reading did not work right now". The sampler maps
-#: it to ``STATE_UNSUPPORTED``, which drops the segment instead of waiting on it.
-GPU_UNSUPPORTED = 'unsupported'
 
 
 def counter_delta(current, previous, mask=COUNTER_MASK):
@@ -85,31 +51,6 @@ def counter_delta(current, previous, mask=COUNTER_MASK):
     function has to reproduce.
     """
     return (int(current) - int(previous)) & mask
-
-
-def cpu_percent(previous, current):
-    """CPU utilisation from two cumulative ``(idle, busy)`` readings.
-
-    ``busy`` is ``kernel + user - idle``: GetSystemTimes counts idle time
-    inside kernel time, so subtracting it back out is what makes the ratio
-    meaningful.
-
-    A missing baseline returns ``None``. A *non-increasing total* returns
-    ``None`` too: it means the counters did not advance (a frozen or reused
-    reading), so no rate can be derived. A total that advanced with zero busy
-    time returns ``0.0`` — the machine really was idle for that interval, and
-    reporting ``--`` there would hide a valid measurement.
-    """
-    if not previous or not current:
-        return None
-    idle = int(current[0]) - int(previous[0])
-    busy = int(current[1]) - int(previous[1])
-    if idle < 0 or busy < 0:
-        return None
-    total = idle + busy
-    if total <= 0:
-        return None
-    return min(100.0, max(0.0, busy * 100.0 / total))
 
 
 def network_rates(previous, current, elapsed):
@@ -134,110 +75,15 @@ def network_rates(previous, current, elapsed):
     return (float(down) / elapsed, float(up) / elapsed)
 
 
-def parse_gpu_instance(name):
-    """``(luid, physical, engine)`` from a PDH GPU Engine instance name.
-
-    The LUID is a pair of 64-bit halves spelled ``_luid_<low>_<high>_``; both
-    halves together identify the adapter, so they stay joined. Returns ``None``
-    for a name that does not follow the documented shape: a name this collector
-    cannot parse is not a reading of an unknown adapter, so it is skipped rather
-    than attributed to a made-up key.
-
-    Example: ``pid_1234_luid_0x00000000_0x0000E016_phys_0_eng_0_engtype_3D``
-    → ``('0x00000000_0x0000E016', '0', '0')``
-    """
-    if not isinstance(name, str) or not name.startswith('pid_'):
-        return None
-    luid_at = name.find(_LUID_TAG)
-    if luid_at < 0:
-        return None
-    phys_at = name.find(_PHYS_TAG, luid_at)
-    if phys_at < 0:
-        return None
-    eng_at = name.find(_ENG_TAG, phys_at)
-    if eng_at < 0:
-        return None
-    engtype_at = name.find(_ENGTYPE_TAG, eng_at)
-    if engtype_at < 0:
-        return None
-    luid = name[luid_at + len(_LUID_TAG):phys_at]
-    phys = name[phys_at + len(_PHYS_TAG):eng_at]
-    engine = name[eng_at + len(_ENG_TAG):engtype_at]
-    if not luid or not engine:
-        return None
-    return (luid, phys, engine)
-
-
-def group_gpu_engines(items):
-    """``[(instance name, value)]`` → ``(engine totals, adapter peaks)``.
-
-    Engine totals sum across pids for the same ``(luid, phys, eng)``: that is
-    one physical engine shared by every process using it, and each process
-    reports its own share. Adapter peaks take the busiest engine, because a GPU
-    rendering on one engine while copying on another is as busy as its busiest
-    engine, not the sum. Values are clamped to 0..100; a non-finite reading is
-    skipped, never counted as zero.
-
-    Keys: engine totals are keyed by ``(luid, phys, eng)``, adapter peaks by the
-    LUID pair.
-    """
-    totals = {}
-    for item in items or ():
-        if not isinstance(item, (tuple, list)) or len(item) != 2:
-            continue
-        name, raw = item
-        key = parse_gpu_instance(name)
-        if key is None:
-            continue
-        if raw is None or isinstance(raw, bool) or isinstance(raw, str):
-            continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if value != value or value in (float('inf'), float('-inf')):
-            continue
-        totals[key] = totals.get(key, 0.0) + value
-    adapters = {}
-    for (luid, _phys, _engine), value in totals.items():
-        clamped = min(100.0, max(0.0, value))
-        adapters[luid] = max(adapters.get(luid, 0.0), clamped)
-    return (dict(totals), adapters)
-
-
-def gpu_percent(items):
-    """Busiest engine of the busiest adapter, or ``None`` when unreadable."""
-    engines, adapters = group_gpu_engines(items)
-    # Pick the adapter with the highest peak; ties resolve by key order so the
-    # answer is stable between two equally busy adapters.
-    if not adapters:
-        return None
-    return max(adapters.values())
-
-
-class _PdHFormattedCounterValue(ctypes.Structure):
-    _fields_ = (('CStatus', ctypes.c_ulong),
-                ('doubleValue', ctypes.c_double))
-
-
-class _PdHItem(ctypes.Structure):
-    _fields_ = (('szName', ctypes.c_wchar_p),
-                ('FmtValue', _PdHFormattedCounterValue))
-
-
 class WindowsMetricsBackend:
-    """Reads Win32 counters without touching window or input state.
+    """Reads the network octet counters without touching window or input state.
 
-    ``read`` returns ``None`` when the platform is unsupported or when every
-    probe failed, and otherwise a dict whose keys may each still be ``None``:
-    one broken probe degrades only its own metric.
+    ``read`` returns ``None`` when the platform is unsupported or the probe
+    failed, and otherwise a dict whose ``net`` key may still be ``None``.
     """
 
     def __init__(self):
-        self._kernel32 = None
         self._iphlpapi = None
-        self._pdh = None
-        self._gpu_query = None
 
     def read(self):
         """Return one raw reading, or ``None`` when no reading is possible."""
@@ -246,39 +92,17 @@ class WindowsMetricsBackend:
         except Exception:
             return None
 
-    def close(self):
-        """Release the PDH query. Safe to call repeatedly."""
-        self._close_gpu()
-
     def _read(self):
         if sys.platform != 'win32':
-            # Every counter on this platform is missing, and the GPU one is
-            # missing because the capability does not exist — say so, so the
-            # sampler can drop that segment instead of waiting on it forever.
-            return {'cpu': None, 'mem': None, 'net': None, 'gpu': GPU_UNSUPPORTED}
-        kernel32 = self._kernel()
+            # Every counter on this platform is missing.
+            return {'net': None}
         iphlpapi = self._iphlp()
         reading = {
-            'cpu': self._cpu_times(kernel32),
-            'mem': self._mem_percent(kernel32),
             'net': self._net_octets(iphlpapi),
-            'gpu': self._gpu_read(),
         }
         if all(value is None for value in reading.values()):
             return None
         return reading
-
-    def _kernel(self):
-        if self._kernel32 is None:
-            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-            kernel32.GetSystemTimes.restype = ctypes.c_int
-            kernel32.GetSystemTimes.argtypes = (ctypes.POINTER(_FileTime),
-                                                ctypes.POINTER(_FileTime),
-                                                ctypes.POINTER(_FileTime))
-            kernel32.GlobalMemoryStatusEx.restype = ctypes.c_int
-            kernel32.GlobalMemoryStatusEx.argtypes = (ctypes.POINTER(_MemoryStatusEx),)
-            self._kernel32 = kernel32
-        return self._kernel32
 
     def _iphlp(self):
         if self._iphlpapi is None:
@@ -292,28 +116,6 @@ class WindowsMetricsBackend:
             iphlpapi.FreeMibTable.argtypes = (ctypes.c_void_p,)
             self._iphlpapi = iphlpapi
         return self._iphlpapi
-
-    def _cpu_times(self, kernel32):
-        """Cumulative ``(idle, busy)`` ticks, or ``None``."""
-        idle = _FileTime()
-        kernel = _FileTime()
-        user = _FileTime()
-        if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel),
-                                       ctypes.byref(user)):
-            return None
-        idle_ticks = _filetime_value(idle)
-        busy_ticks = _filetime_value(kernel) + _filetime_value(user) - idle_ticks
-        if idle_ticks < 0 or busy_ticks < 0:
-            return None
-        return (idle_ticks, busy_ticks)
-
-    def _mem_percent(self, kernel32):
-        status = _MemoryStatusEx()
-        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
-        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return None
-        value = int(status.dwMemoryLoad)
-        return float(value) if 0 <= value <= 100 else None
 
     def _net_octets(self, iphlpapi):
         """``{index: (in, out)}`` for connected, non-filter, non-loopback rows.
@@ -348,97 +150,6 @@ class WindowsMetricsBackend:
             return table
         finally:
             iphlpapi.FreeMibTable(table_ptr)
-
-    # -- GPU ---------------------------------------------------------------
-
-    def _pdh_api(self):
-        if self._pdh is None:
-            pdh = ctypes.WinDLL('pdh', use_last_error=True)
-            pdh.PdhOpenQueryW.restype = ctypes.c_ulong
-            pdh.PdhOpenQueryW.argtypes = (ctypes.c_wchar_p, ctypes.c_size_t,
-                                          ctypes.POINTER(ctypes.c_void_p))
-            pdh.PdhAddEnglishCounterW.restype = ctypes.c_ulong
-            pdh.PdhAddEnglishCounterW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p,
-                                                  ctypes.c_size_t,
-                                                  ctypes.POINTER(ctypes.c_void_p))
-            pdh.PdhCollectQueryData.restype = ctypes.c_ulong
-            pdh.PdhCollectQueryData.argtypes = (ctypes.c_void_p,)
-            pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_ulong
-            pdh.PdhGetFormattedCounterArrayW.argtypes = (
-                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
-                ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p)
-            pdh.PdhCloseQuery.restype = ctypes.c_ulong
-            pdh.PdhCloseQuery.argtypes = (ctypes.c_void_p,)
-            self._pdh = pdh
-        return self._pdh
-
-    def _gpu_read(self):
-        """One GPU utilisation reading, or ``None`` when it is not available.
-
-        Returns :data:`GPU_UNSUPPORTED` when this machine has no GPU engine
-        counters at all — a non-Windows platform, or a driver that exposes none.
-        That is a *capability* answer, not a "not yet" one: the sampler drops the
-        segment and the card explains why, instead of showing ``--`` forever on a
-        machine that will never produce a number.
-
-        The query is opened once and kept: opening it per sample would rebuild
-        the whole instance list every second. The unsupported verdict is
-        remembered for the rest of the process, so the probe cost is paid once
-        rather than once per second.
-        """
-        if sys.platform != 'win32':
-            self._gpu_query = False
-            return GPU_UNSUPPORTED
-        pdh = self._pdh_api()
-        if self._gpu_query is False:
-            return GPU_UNSUPPORTED
-        if self._gpu_query is None:
-            query = ctypes.c_void_p()
-            counter = ctypes.c_void_p()
-            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != ERROR_SUCCESS:
-                self._gpu_query = False
-                return GPU_UNSUPPORTED
-            if pdh.PdhAddEnglishCounterW(query, GPU_COUNTER_PATH, 0,
-                                         ctypes.byref(counter)) != ERROR_SUCCESS:
-                pdh.PdhCloseQuery(query)
-                self._gpu_query = False
-                return GPU_UNSUPPORTED
-            self._gpu_query = (query, counter)
-        query, counter = self._gpu_query
-        if pdh.PdhCollectQueryData(query) != ERROR_SUCCESS:
-            return None
-        return self._gpu_array(pdh, counter)
-
-    def _gpu_array(self, pdh, counter):
-        size = ctypes.c_ulong(0)
-        count = ctypes.c_ulong(0)
-        status = pdh.PdhGetFormattedCounterArrayW(
-            counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), None)
-        if status != PDH_MORE_DATA or size.value == 0:
-            # No value yet (a percentage counter needs two collections) or the
-            # instance list is empty. Both mean "no reading", never zero.
-            return None
-        buffer = ctypes.create_string_buffer(size.value)
-        status = pdh.PdhGetFormattedCounterArrayW(
-            counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), buffer)
-        if status != ERROR_SUCCESS:
-            return None
-        items = ctypes.cast(buffer, ctypes.POINTER(_PdHItem))
-        readings = []
-        for index in range(count.value):
-            item = items[index]
-            if item.FmtValue.CStatus != ERROR_SUCCESS:
-                continue
-            readings.append((item.szName, float(item.FmtValue.doubleValue)))
-        return gpu_percent(readings)
-
-    def _close_gpu(self):
-        if isinstance(self._gpu_query, tuple):
-            try:
-                self._pdh.PdhCloseQuery(self._gpu_query[0])
-            except Exception:
-                pass
-        self._gpu_query = False
 
 
 class _MibIfRow2(ctypes.Structure):
@@ -487,24 +198,3 @@ class _MibIfRow2(ctypes.Structure):
                 ('OutMulticastOctets', ctypes.c_ulonglong),
                 ('OutBroadcastOctets', ctypes.c_ulonglong),
                 ('OutQLen', ctypes.c_ulonglong))
-
-
-class _FileTime(ctypes.Structure):
-    _fields_ = (('dwLowDateTime', ctypes.c_ulong),
-                ('dwHighDateTime', ctypes.c_ulong))
-
-
-class _MemoryStatusEx(ctypes.Structure):
-    _fields_ = (('dwLength', ctypes.c_ulong),
-                ('dwMemoryLoad', ctypes.c_ulong),
-                ('ullTotalPhys', ctypes.c_ulonglong),
-                ('ullAvailPhys', ctypes.c_ulonglong),
-                ('ullTotalPageFile', ctypes.c_ulonglong),
-                ('ullAvailPageFile', ctypes.c_ulonglong),
-                ('ullTotalVirtual', ctypes.c_ulonglong),
-                ('ullAvailVirtual', ctypes.c_ulonglong),
-                ('ullAvailExtendedVirtual', ctypes.c_ulonglong))
-
-
-def _filetime_value(value):
-    return int(value.dwLowDateTime) + (int(value.dwHighDateTime) << 32)

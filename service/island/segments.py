@@ -23,16 +23,15 @@ State discipline
 
 # ------------------------------------------------------------------ segment ids
 NETWORK = 'network'
-CPU = 'cpu'
-MEM = 'mem'
-GPU = 'gpu'
 FPS = 'fps'
 #: Built-in ids are reserved: an unknown id in the config is not the same thing
 #: as a capability this machine lacks, and the two must stay distinguishable.
-BUILTIN_SEGMENT_IDS = frozenset({NETWORK, CPU, MEM, GPU, FPS})
+#: ``fps`` is declared but never fed — the privacy red line forbids reading the
+#: foreground process, so it ships as a placeholder with its reason, not data.
+BUILTIN_SEGMENT_IDS = frozenset({NETWORK, FPS})
 #: The order a fresh install shows. Time is the primary segment and is not in
 #: this list; these are the metric segments beside it.
-DEFAULT_METRIC_IDS = (CPU, MEM, NETWORK)
+DEFAULT_METRIC_IDS = (NETWORK,)
 
 # ------------------------------------------------------------------ states
 STATE_OK = 'ok'
@@ -53,11 +52,9 @@ ALERT_LEVELS = frozenset({ALERT_WARN, ALERT_CRIT})
 #: Per-metric two-level thresholds as percent (warn, crit). Only metrics with a
 #: cross-machine comparable scale belong here: network latency and throughput
 #: vary by orders of magnitude between a home line and a datacenter, so a fixed
-#: line for them would be false precision.
-ALERT_THRESHOLDS = {
-    CPU: (80.0, 92.0),
-    MEM: (85.0, 95.0),
-}
+#: line for them would be false precision. No surviving metric qualifies, so the
+#: table is empty; the two-level machinery stays for whatever qualifies later.
+ALERT_THRESHOLDS = {}
 #: Hysteresis in points: a level only clears once the reading falls this far
 #: below the line that raised it, so 79/80 oscillation cannot flicker the colour.
 ALERT_HYSTERESIS = 3.0
@@ -72,48 +69,34 @@ _ALERT_BY_ORDER = ('', ALERT_WARN, ALERT_CRIT)
 #: the "gigabit saturated" envelope rather than the pathological worst case:
 #: taking the latter would leave a wide empty gap beside typical readings.
 MAX_TEXT = {
-    CPU: '888',
-    MEM: '888',
-    GPU: '100',
     FPS: '9999+',
     NETWORK: '↓1023M ↑1023M 999ms',
 }
 assert NETWORK in MAX_TEXT
+assert FPS in MAX_TEXT
 #: Slot width of the network fields, in characters. The format right-aligns each
 #: into this many columns, which is what makes a changing rate unable to resize
 #: the capsule (the reference implementation's 5-column contract).
 NET_SLOT_COLUMNS = 5
 #: Capsule labels. Network carries its own ↓↑ glyphs and has no label.
 LABELS = {
-    CPU: 'CPU',
-    MEM: '内存',
-    GPU: 'GPU',
     FPS: 'FPS',
     NETWORK: '',
 }
 #: Human names for the card, where the network segment must be spelled out.
 CARD_NAMES = {
     NETWORK: '网络',
-    CPU: 'CPU',
-    MEM: '内存',
-    GPU: 'GPU',
     FPS: 'FPS',
 }
 #: Unit spelled out in the card. The capsule only shows compact readings.
 CARD_UNIT_FULL = {
     NETWORK: '速率 KB/s',
-    CPU: '百分比',
-    MEM: '百分比',
-    GPU: '最忙引擎',
     FPS: '帧每秒',
 }
 #: Where the number comes from, in plain words. The capsule says nothing about
 #: provenance; the card is the one place that explains it.
 CARD_SOURCE = {
     NETWORK: '本机采样',
-    CPU: '本机采样',
-    MEM: '本机采样',
-    GPU: '本机采样',
     FPS: '本机采样',
 }
 
@@ -130,18 +113,6 @@ def _finite(value):
     if number != number or number in (float('inf'), float('-inf')):
         return None
     return number
-
-
-def format_percent(value):
-    """``0%`` / ``61%`` / ``999%``; anything unreadable is ``--``.
-
-    Rounded, never clamped: an impossible reading has to look wrong instead of
-    being silently pinned to 100.
-    """
-    number = _finite(value)
-    if number is None:
-        return UNKNOWN_TEXT
-    return '%d%%' % int(round(number))
 
 
 def format_rate(value):

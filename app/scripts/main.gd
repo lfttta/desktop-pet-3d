@@ -780,16 +780,56 @@ func _on_proactive_vision(text: String) -> void:
 		return
 	show_bubble(line, _bubble_seconds())
 
-## Forwards the reply's spoken line to the speech player. The chat window owns
-## the session; this only adds the one connection it does not react to itself.
+## Forwards the reply's spoken line to the speech player.
+##
+## The session emits `speech_requested` for the line a reply asked to have read
+## aloud; it used to connect straight to `tts_player.speak`. It now goes through
+## `_on_chat_speech` so `dialogue.reply_voice_enabled` can veto it. That is a
+## second, independent gate on top of the player's own `voice.enabled` check:
+## voice.enabled switches the whole speech backend, while this one only decides
+## whether an assistant reply is spoken. Local lines (greetings, the pet's own
+## quips) bypass it — they are not replies.
 func _connect_chat_speech() -> void:
 	if chat_window == null or tts_player == null:
 		return
 	var session: Object = chat_window.get("_session")
 	if session == null or not session.has_signal("speech_requested"):
 		return
-	if not session.is_connected("speech_requested", tts_player.speak):
-		session.connect("speech_requested", tts_player.speak)
+	if not session.is_connected("speech_requested", _on_chat_speech):
+		session.connect("speech_requested", _on_chat_speech)
+
+## The `dialogue.reply_voice_enabled` gate in front of the speech player. Before
+## schema v16 there was no such switch: `_connect_chat_speech` wired
+## `speech_requested` straight to the player, so every reply that asked to be read
+## was read. The switch is therefore the user's opt-out and the default is on;
+## a service older than v16 sends no dialogue group and must keep that pre-v16
+## behaviour instead of silently silencing replies.
+func _on_chat_speech(text: String) -> void:
+	if not reply_voice_enabled():
+		return
+	if tts_player != null:
+		tts_player.speak(text)
+
+## Whether assistant replies may be read aloud. Public so a test can assert the
+## gate without driving the whole session, and so a future caller never has to
+## re-implement the fallback: a missing group reads as on, which is the pre-v16
+## behaviour (replies were spoken with no switch at all). A group that is present
+## but unreadable reads as off, so only a real bool can ever turn speech on.
+##
+## The chat window exposes the same answer as a public method, and it is asked
+## first so the window's own copy stays the one the reply path consults; the
+## saved document is the fallback for the brief window where the chat window
+## does not exist yet. Neither path reflects into a private field.
+func reply_voice_enabled() -> bool:
+	if chat_window != null and chat_window.has_method("reply_voice_enabled"):
+		return bool(chat_window.reply_voice_enabled())
+	if not saved_settings.has("dialogue"):
+		return true
+	var group: Variant = saved_settings.get("dialogue")
+	if not group is Dictionary:
+		return false
+	var value: Variant = (group as Dictionary).get("reply_voice_enabled", true)
+	return value if value is bool else false
 
 ## Wires the chat session to the pet's app-side phrase pools, so the apology and
 ## waiting libraries are actually reachable: a failed request lets the pet
@@ -827,8 +867,20 @@ func _on_chat_request_failed(_code: String, _message: String, _retryable: bool) 
 	_settle_chat_request()
 	say_apology()
 
+## The reply has settled: the session emitted the final assistant text, so the
+## waiting measurement can end and the island can pulse once.
+##
+## The pulse lives here rather than in `_on_chat_reply` because that handler is
+## the bubble path: it returns early when `bubble.enabled` is off or
+## `bubble.show_replies` is false, and the island's "a reply arrived" effect must
+## not depend on whether the desktop bubble was allowed to show. Both handlers
+## listen to the same `assistant_message` signal, so wiring the pulse into
+## exactly one of them keeps it to one pulse per reply; the island itself owns
+## the `event_effects` switch and makes the call a no-op when it is off.
 func _on_chat_reply_settled(_text: String) -> void:
 	_settle_chat_request()
+	if island_window != null and island_window.has_method("notify_reply_arrived"):
+		island_window.notify_reply_arrived()
 
 func _on_chat_cancelled() -> void:
 	_settle_chat_request()

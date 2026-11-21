@@ -26,6 +26,7 @@ const AI_DEFAULTS := {
 	"monthly_cost_budget": 15.0,
 	"max_tokens": 800,
 	"max_retries": 1,
+	"verify_ssl": true,
 	"currency": "USD",
 	"input_price_per_million": 0.0,
 	"output_price_per_million": 0.0,
@@ -43,6 +44,7 @@ const AI_PROVIDER_DEFAULTS := {
 	"connect_timeout_ms": 5000,
 	"request_timeout_ms": 30000,
 	"max_retries": 1,
+	"verify_ssl": true,
 	"currency": "USD",
 	"input_price_per_million": 0.0,
 	"output_price_per_million": 0.0,
@@ -114,6 +116,32 @@ const VOICE_DEFAULTS := {
 	"rate": 0,
 	"volume": 70,
 }
+# Mirrors service/settings.py DIALOGUE_DEFAULTS. The dialogue group is schema
+# v16; an older service rejects the whole patch when it sees the key, so the
+# page locks its controls and the save omits the group entirely.
+#
+# `roleplay_scene`/`roleplay_cast` are injected into the system prompt by the
+# service and `reply_voice_enabled` only decides whether the app speaks a reply,
+# so every key here is stored where it is used rather than duplicated app-side.
+const DIALOGUE_DEFAULTS := {
+	"roleplay_enabled": false,
+	"roleplay_scene": "",
+	"roleplay_cast": "",
+	# On by default: before schema v16 the app wired the reply's spoken line
+	# straight to the speech player, so replies that asked to be read were read.
+	# This switch is the user's opt-out, not a factory-off default.
+	"reply_voice_enabled": true,
+}
+const DIALOGUE_SCHEMA := 16
+const DIALOGUE_SCENE_MAX := 500
+const DIALOGUE_CAST_MAX := 600
+## `ai.verify_ssl` arrived with the same v16 step as the dialogue group, so the
+## page gates the TLS switch on that version: a v12-v15 service rejects an
+## unknown endpoint field and would drop the whole patch.
+const VERIFY_SSL_SCHEMA := 16
+## The sentence under the TLS switch. Turning verification off is a real
+## downgrade: anyone on the path can read and rewrite the conversation.
+const VERIFY_SSL_HINT := "跳过校验后，对话内容在网络上可能被读到或被篡改。仅用于自签名的本地服务。"
 # Mirrors service/settings.py EXPRESSION_TONES; expression.tone only exists
 # from schema v9, and the service rejects any value outside this list.
 const EXPRESSION_TONES := {
@@ -397,6 +425,17 @@ var ai_daily_tokens: SpinBox
 var ai_monthly_budget: SpinBox
 var ai_max_tokens: SpinBox
 var ai_max_retries: SpinBox
+## Inverted display of the selected endpoint's `verify_ssl`: a tick means
+## "skip the certificate check". The endpoint stores the positive form, so the
+## page never writes the inverted value itself.
+var ai_verify_ssl_skip: CheckButton
+## The warning that explains what skipping the check costs. Always on screen
+## rather than only while the switch is on: it is the reason to leave it alone.
+var ai_verify_ssl_hint: Label
+var dialogue_roleplay_enabled: CheckButton
+var dialogue_roleplay_scene: TextEdit
+var dialogue_roleplay_cast: TextEdit
+var dialogue_reply_voice: CheckButton
 var ai_provider: LineEdit
 var ai_chat_path: LineEdit
 var ai_currency: LineEdit
@@ -507,6 +546,11 @@ var _island_metric_order: Array = []
 ## An upgraded file has no group at all, and then the baseline is the default
 ## list: the page would otherwise show every card off.
 var _features_baseline: Array = []
+# The `dialogue` group the page was populated with, defaults already backfilled.
+# The save patch diffs the controls against it so a save that touched nothing
+# here sends no dialogue group at all — an older service would reject it.
+var _dialogue_baseline := {}
+
 # One CheckButton per module id, keyed by id rather than by index so the page can
 # address a card without depending on the section layout.
 var _feature_checks := {}
@@ -815,9 +859,6 @@ func _build_basic_page() -> void:
 	slider_row.add_child(size_value)
 	size_slider.value_changed.connect(func(value: float): size_value.text = "%d%%" % roundi(value * 100))
 	_row(page, "显示大小", slider_row)
-	behavior_enabled = CheckButton.new()
-	behavior_enabled.text = "允许自己走动与演动作"
-	_row(page, "自主行为", behavior_enabled)
 	autostart_enabled = CheckButton.new()
 	autostart_enabled.text = "登录 Windows 后自动启动"
 	_row(page, "开机自启", autostart_enabled)
@@ -1040,6 +1081,30 @@ func _build_ai_page() -> void:
 	_row(page, "单次回复上限（tokens）", ai_max_tokens)
 	ai_max_retries = _spin(0, 10, 1)
 	_row(page, "失败重试次数", ai_max_retries)
+	_section(page, "场景扮演")
+	dialogue_roleplay_enabled = CheckButton.new()
+	dialogue_roleplay_enabled.text = "启用场景扮演"
+	dialogue_roleplay_enabled.toggled.connect(func(_on: bool): _refresh_dialogue_controls())
+	_row(page, "场景扮演", dialogue_roleplay_enabled)
+	dialogue_roleplay_scene = _multiline(DIALOGUE_SCENE_MAX, 80)
+	dialogue_roleplay_scene.placeholder_text = "把场景说清楚，例如：雨夜的便利店，柜台后只有你们两个。"
+	_row(page, "场景描述", dialogue_roleplay_scene)
+	dialogue_roleplay_cast = _multiline(DIALOGUE_CAST_MAX, 110)
+	dialogue_roleplay_cast.placeholder_text = "可选。列出场上人物与各自的身份关系，例如：你——常来的客人；我——夜班店员。"
+	_row(page, "在场人物", dialogue_roleplay_cast)
+	_section(page, "回复朗读")
+	dialogue_reply_voice = CheckButton.new()
+	dialogue_reply_voice.text = "念出助手回复"
+	_row(page, "念出助手回复", dialogue_reply_voice)
+	_section(page, "证书")
+	ai_verify_ssl_skip = CheckButton.new()
+	ai_verify_ssl_skip.text = "跳过 SSL 证书校验"
+	_row(page, "跳过校验", ai_verify_ssl_skip)
+	ai_verify_ssl_hint = Label.new()
+	ai_verify_ssl_hint.text = VERIFY_SSL_HINT
+	ai_verify_ssl_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	ai_verify_ssl_hint.add_theme_color_override("font_color", Color("d8a657"))
+	page.add_child(ai_verify_ssl_hint)
 	_section(page, "深度思考")
 	ai_thinking = OptionButton.new()
 	for value in THINKING_CHOICES.keys():
@@ -1160,7 +1225,19 @@ func _build_expression_page() -> void:
 	page.add_child(expression_panel)
 
 func _build_autonomy_page() -> void:
-	var page := _page("主动", "AutonomyPage")
+	# The reference project's first-level 自动化与联动 page, cut down to what this
+	# build actually has: quiet hours and the manual quiet action, proactive
+	# behaviour pacing, vision cadence, the desktop policies, and the bubble and
+	# greeting. There is no todo or agent-link module here, so those cards from
+	# the reference page are deliberately absent rather than stubbed.
+	#
+	# The page keeps the 主动 tab slot (sixth) so the tab count stays eight and
+	# every automation control lives in exactly one place. `behavior_enabled`
+	# moves here with `walk_enabled`: the whole `behavior` group sits together,
+	# and leaving one switch behind would be the two-entry-points problem the
+	# move exists to avoid.
+	var page := _page("自动化与联动", "AutomationPage")
+	_section(page, "主动行为")
 	autonomy_enabled = CheckButton.new()
 	autonomy_enabled.text = "启用主动行为"
 	_row(page, "主动行为", autonomy_enabled)
@@ -1179,7 +1256,26 @@ func _build_autonomy_page() -> void:
 	quiet_end_input.max_length = 5
 	quiet_end_input.placeholder_text = "HH:MM"
 	_row(page, "安静结束", quiet_end_input)
+	_section(page, "免打扰")
+	quiet_minutes = OptionButton.new()
+	for minutes in QUIET_MINUTE_CHOICES:
+		quiet_minutes.add_item("%d 分钟" % minutes)
+		quiet_minutes.set_item_metadata(quiet_minutes.item_count - 1, minutes)
+	_row(page, "安静时长", quiet_minutes)
+	var quiet_row := HBoxContainer.new()
+	quiet_button = Button.new()
+	quiet_button.text = "进入安静模式"
+	quiet_button.pressed.connect(_set_quiet)
+	quiet_row.add_child(quiet_button)
+	autonomy_status = Label.new()
+	autonomy_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	autonomy_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	quiet_row.add_child(autonomy_status)
+	page.add_child(quiet_row)
 	_section(page, "自主行为")
+	behavior_enabled = CheckButton.new()
+	behavior_enabled.text = "允许自己走动与演动作"
+	_row(page, "自主行为", behavior_enabled)
 	walk_enabled = CheckButton.new()
 	walk_enabled.text = "允许自主行走"
 	_row(page, "自主行走", walk_enabled)
@@ -1203,21 +1299,6 @@ func _build_autonomy_page() -> void:
 	desktop_state_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	desktop_state_label.text = "当前：—"
 	page.add_child(desktop_state_label)
-	quiet_minutes = OptionButton.new()
-	for minutes in QUIET_MINUTE_CHOICES:
-		quiet_minutes.add_item("%d 分钟" % minutes)
-		quiet_minutes.set_item_metadata(quiet_minutes.item_count - 1, minutes)
-	_row(page, "安静时长", quiet_minutes)
-	var quiet_row := HBoxContainer.new()
-	quiet_button = Button.new()
-	quiet_button.text = "进入安静模式"
-	quiet_button.pressed.connect(_set_quiet)
-	quiet_row.add_child(quiet_button)
-	autonomy_status = Label.new()
-	autonomy_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	autonomy_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	quiet_row.add_child(autonomy_status)
-	page.add_child(quiet_row)
 	_section(page, "识屏（截图理解）")
 	vision_enabled = CheckButton.new()
 	vision_enabled.text = "允许拍照看屏幕"
@@ -1338,6 +1419,23 @@ func _spin(min_value: float, max_value: float, step: float) -> SpinBox:
 	box.custom_minimum_size.x = 140
 	return box
 
+## A fixed-height multiline field. TextEdit has no `max_length`, so the cap is
+## enforced when the value is read (see `_text_edit_value`) instead of silently
+## truncating what the user types.
+func _multiline(height: int, min_width := 0) -> TextEdit:
+	var box := TextEdit.new()
+	box.custom_minimum_size = Vector2(min_width, height)
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	return box
+
+## Reads a multiline field back, capped exactly the way the service validates
+## it. A longer value is clipped rather than sent and rejected.
+func _text_edit_value(box: TextEdit, max_chars: int) -> String:
+	if box == null:
+		return ""
+	return box.text.strip_edges().substr(0, max_chars)
+
 func _panels() -> Array:
 	return [memory_panel, expression_panel, growth_panel, usage_panel]
 
@@ -1405,6 +1503,13 @@ func populate(settings: Dictionary) -> void:
 	_voice_name = str(voice.get("voice", VOICE_DEFAULTS.voice))
 	_voice_rate = int(voice.get("rate", VOICE_DEFAULTS.rate))
 	_voice_volume = int(voice.get("volume", VOICE_DEFAULTS.volume))
+	var dialogue := _dialogue_group(_group(settings, "dialogue"))
+	dialogue_roleplay_enabled.button_pressed = bool(dialogue.roleplay_enabled)
+	dialogue_roleplay_scene.text = str(dialogue.roleplay_scene)
+	dialogue_roleplay_cast.text = str(dialogue.roleplay_cast)
+	dialogue_reply_voice.button_pressed = bool(dialogue.reply_voice_enabled)
+	_dialogue_baseline = dialogue.duplicate(true)
+	_refresh_dialogue_controls()
 	var embedding := _group(ai, "embedding")
 	embedding_enabled.button_pressed = bool(embedding.get("enabled", EMBEDDING_DEFAULTS.enabled))
 	embedding_model.text = str(embedding.get("model", EMBEDDING_DEFAULTS.model))
@@ -1625,8 +1730,11 @@ func _ai_patch() -> Dictionary:
 
 ## One endpoint built from the AI page controls. Used for the selected entry in
 ## `providers` and for the per-endpoint key commands.
+##
+## `verify_ssl` is the one field the page shows inverted, so it is written back
+## in its stored (positive) form here rather than sent as the checkbox reads.
 func _edited_endpoint_entry() -> Dictionary:
-	return {
+	var entry := {
 		"name": ai_provider.text.strip_edges(),
 		"base_url": ai_base_url.text.strip_edges(),
 		"chat_path": ai_chat_path.text.strip_edges(),
@@ -1648,6 +1756,11 @@ func _edited_endpoint_entry() -> Dictionary:
 			"dimensions": int(embedding_dimensions.value),
 		},
 	}
+	# `verify_ssl` is schema v16; a v12-v15 service rejects the whole patch when
+	# an endpoint carries a field it does not know.
+	if _supports_schema(VERIFY_SSL_SCHEMA):
+		entry["verify_ssl"] = not ai_verify_ssl_skip.button_pressed
+	return entry
 
 func _group(settings: Dictionary, name: String) -> Dictionary:
 	var value: Variant = settings.get(name, {})
@@ -1878,7 +1991,10 @@ func _load_endpoint_fields() -> void:
 	ai_output_price.value = float(entry.get("output_price_per_million", AI_PROVIDER_DEFAULTS.output_price_per_million))
 	_select_metadata(ai_thinking, str(entry.get("thinking", AI_PROVIDER_DEFAULTS.thinking)))
 	_select_metadata(ai_reasoning_effort, str(entry.get("reasoning_effort", AI_PROVIDER_DEFAULTS.reasoning_effort)))
+	# The endpoint stores the positive policy; the switch shows the opt-out.
+	ai_verify_ssl_skip.button_pressed = not bool(entry.get("verify_ssl", AI_PROVIDER_DEFAULTS.verify_ssl))
 	_refresh_thinking_controls()
+	_refresh_verify_ssl_controls()
 
 
 ## Selects the option whose metadata equals `value`, else the first one.
@@ -1916,6 +2032,66 @@ func _refresh_web_search_controls() -> void:
 	web_search_engine.disabled = not on
 	web_search_results.editable = on
 	web_search_fetch.disabled = not on
+
+
+## Backfills the `dialogue` group the same way the island page does, so a
+## pre-v16 document (no group at all) and a damaged partial one both render the
+## service defaults instead of stale values from the previous document.
+func _dialogue_group(stored: Dictionary) -> Dictionary:
+	var group: Dictionary = {}
+	for key in DIALOGUE_DEFAULTS.keys():
+		group[key] = stored.get(key, DIALOGUE_DEFAULTS[key])
+	for key in ["roleplay_enabled", "reply_voice_enabled"]:
+		var raw: Variant = group[key]
+		group[key] = raw if raw is bool else bool(DIALOGUE_DEFAULTS[key])
+	group.roleplay_scene = str(group.roleplay_scene).substr(0, DIALOGUE_SCENE_MAX)
+	group.roleplay_cast = str(group.roleplay_cast).substr(0, DIALOGUE_CAST_MAX)
+	return group
+
+
+## The `dialogue` patch: only the keys the controls now disagree with the
+## populated baseline on, so an untouched page sends no group at all.
+func _dialogue_patch() -> Dictionary:
+	if _dialogue_baseline.is_empty():
+		return {}
+	var current := {
+		"roleplay_enabled": dialogue_roleplay_enabled.button_pressed,
+		"roleplay_scene": _text_edit_value(dialogue_roleplay_scene, DIALOGUE_SCENE_MAX),
+		"roleplay_cast": _text_edit_value(dialogue_roleplay_cast, DIALOGUE_CAST_MAX),
+		"reply_voice_enabled": dialogue_reply_voice.button_pressed,
+	}
+	var patch := {}
+	for key in current.keys():
+		if current[key] != _dialogue_baseline.get(key):
+			patch[key] = current[key]
+	return patch
+
+
+## The scene and cast fields lock while role-play is off: the service ignores
+## both unless `roleplay_enabled` is on, and editable fields would invite edits
+## that never reach the prompt. They also lock on a pre-v16 service, which
+## rejects the whole dialogue group.
+func _refresh_dialogue_controls() -> void:
+	if dialogue_roleplay_enabled == null:
+		return
+	var ready := _service != null and _service_state == "ready"
+	var dialogue_ready := ready and _supports_schema(DIALOGUE_SCHEMA)
+	var roleplay := dialogue_roleplay_enabled.button_pressed
+	dialogue_roleplay_enabled.disabled = not dialogue_ready
+	dialogue_reply_voice.disabled = not dialogue_ready
+	# `TextEdit.editable` greys the field the same way a locked LineEdit does.
+	dialogue_roleplay_scene.editable = dialogue_ready and roleplay
+	dialogue_roleplay_cast.editable = dialogue_ready and roleplay
+
+
+## The inverted TLS switch: the endpoint stores the positive policy, the page
+## shows the opt-out. Locked on a pre-v16 service, which rejects the key.
+func _refresh_verify_ssl_controls() -> void:
+	if ai_verify_ssl_skip == null:
+		return
+	var ready := _ai_available and _service_state == "ready" \
+		and _schema_version >= AI_ENDPOINTS_SCHEMA and _supports_schema(VERIFY_SSL_SCHEMA)
+	ai_verify_ssl_skip.disabled = not ready
 
 
 func _on_endpoint_selected(_index: int) -> void:
@@ -2136,6 +2312,13 @@ func _save() -> void:
 		var features_patch := _features_patch()
 		if not features_patch.is_empty():
 			patch["features"] = features_patch
+	# The dialogue group is schema v16. It is diffed against the populated
+	# baseline, so an untouched page sends no group at all — and a pre-v16
+	# service, which rejects the key outright, never receives it.
+	if _supports_schema(DIALOGUE_SCHEMA):
+		var dialogue_patch := _dialogue_patch()
+		if not dialogue_patch.is_empty():
+			patch["dialogue"] = dialogue_patch
 	_apply_autostart()
 	save_requested.emit(patch)
 
@@ -2488,6 +2671,10 @@ func _refresh_controls() -> void:
 	# The features group is schema v15, same rule: the cards lock rather than
 	# offer a save the connected service would reject.
 	_refresh_features_controls()
+	# The dialogue group and the endpoint TLS switch are schema v16; both lock
+	# for the same reason the island and features controls do.
+	_refresh_dialogue_controls()
+	_refresh_verify_ssl_controls()
 	vision_status.text = vision_hint(ready, _supports_schema(11), _vision_available,
 		vision_enabled.button_pressed, _ai_available)
 	if not ready:

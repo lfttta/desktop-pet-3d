@@ -99,7 +99,7 @@ func _test_settings_tabs() -> void:
 	await process_frame
 	check(window.tabs != null, "settings window creates a TabContainer")
 	check(window.tabs.get_tab_count() == 8, "settings window has eight tabs")
-	var expected := ["基础", "功能", "AI", "记忆", "表达", "主动", "成长", "用量与诊断"]
+	var expected := ["基础", "功能", "AI", "记忆", "表达", "自动化与联动", "成长", "用量与诊断"]
 	var titles: Array[String] = []
 	for index in range(window.tabs.get_tab_count()):
 		titles.append(window.tabs.get_tab_title(index))

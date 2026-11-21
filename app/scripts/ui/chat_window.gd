@@ -156,6 +156,23 @@ func show_status(detail: String) -> void:
 	status.text = detail
 	_refresh_availability()
 
+## Whether assistant replies may be read aloud.
+##
+## Public because the desktop owner gates the reply speech on it: the
+## `dialogue` group lives in this window's settings copy, and reading it here
+## keeps that from becoming a reflection call into `_settings`. Before schema
+## v16 there was no switch: `speech_requested` went straight to the player, so a
+## missing group means "on" (the pre-v16 behaviour), and a group that is present
+## but damaged still reads as off.
+func reply_voice_enabled() -> bool:
+	if not _settings.has("dialogue"):
+		return true
+	var group: Variant = _settings.get("dialogue")
+	if not group is Dictionary:
+		return false
+	var value: Variant = (group as Dictionary).get("reply_voice_enabled", true)
+	return value if value is bool else false
+
 func open() -> void:
 	show()
 	grab_focus()

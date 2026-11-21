@@ -27,6 +27,11 @@ const CARD_WIDTH_MAX := 420
 const CARD_MARGIN_X := 16
 const CARD_MARGIN_TOP := 10
 const CARD_MARGIN_BOTTOM := 12
+## Gap between one of the card's four groups and the divider on either side of
+## it, matching the reference card's section rhythm.
+const SECTION_GAP := 10
+## Gap between two lines inside the same group.
+const LINE_GAP := 3
 const CARD_COL_GAP := 8
 const CARD_NAME_COL_MAX := 44
 const CARD_DETAIL_MIN_PX := 96
@@ -172,7 +177,7 @@ func refresh() -> void:
 	var rows := metric_rows()
 	_card_width = card_width(rows)
 	var column := VBoxContainer.new()
-	column.add_theme_constant_override("separation", 10)
+	column.add_theme_constant_override("separation", SECTION_GAP)
 	panel.add_child(column)
 	_column_nodes(column, rows)
 	# Ask the tree how tall it is instead of predicting it from font metrics. A
@@ -189,7 +194,7 @@ func refresh() -> void:
 func _column_nodes(column: VBoxContainer, rows: Array) -> void:
 	# 1. Overview: the primary reading, the tier line, the status dot and word.
 	var overview := VBoxContainer.new()
-	overview.add_theme_constant_override("separation", 3)
+	overview.add_theme_constant_override("separation", LINE_GAP)
 	column.add_child(overview)
 	var primary := _label(primary_text, TITLE_FONT_SIZE, TITLE_COLOR)
 	overview.add_child(primary)
@@ -199,13 +204,18 @@ func _column_nodes(column: VBoxContainer, rows: Array) -> void:
 
 	column.add_child(_divider())
 
-	# 2. Metrics: name, value, then unit · source · age.
+	# 2. Metrics: name, value, then unit · source · age. They sit in their own
+	# group: as direct children of the column they would be separated by the
+	# section gap, so a four-row group would read as four groups.
+	var metric_group := VBoxContainer.new()
+	metric_group.add_theme_constant_override("separation", LINE_GAP)
+	column.add_child(metric_group)
 	if rows.is_empty():
-		column.add_child(_label("没有可显示的指标", BODY_FONT_SIZE, MUTED_COLOR))
+		metric_group.add_child(_label("没有可显示的指标", BODY_FONT_SIZE, MUTED_COLOR))
 	else:
 		var widths := column_widths(rows)
 		for row in rows:
-			column.add_child(_metric_row(row, widths))
+			metric_group.add_child(_metric_row(row, widths))
 
 	column.add_child(_divider())
 
@@ -459,22 +469,25 @@ func column_widths(rows: Array) -> Array:
 ## The height a card with these rows would need, without building it.
 ##
 ## `refresh` measures the real tree; this estimate exists for callers that only
-## want to reserve space. It is a lower bound, so a card sized by it never clips.
+## want to reserve space. It budgets the message at its two declared lines, so it
+## comes out a few pixels taller than the tree measured at one line — reserving
+## that space never clips, and nothing sizes the window from this.
 func card_height(rows: Array) -> int:
 	_ensure_nodes()
-	var overview := _font_height(TITLE_FONT_SIZE) + 3 \
-		+ (0 if tier_text.is_empty() else _font_height(BODY_FONT_SIZE) + 3) \
+	var overview := _font_height(TITLE_FONT_SIZE) + LINE_GAP \
+		+ (0 if tier_text.is_empty() else _font_height(BODY_FONT_SIZE) + LINE_GAP) \
 		+ maxi(_font_height(BODY_FONT_SIZE), 8)
-	var metrics := 0
-	if not rows.is_empty():
-		metrics = 20 + 1
+	# Every group after the overview opens with a divider one section gap above
+	# and below it; the metric rows then sit LINE_GAP apart inside their group.
+	var metrics := 2 * SECTION_GAP + 1
+	if rows.is_empty():
+		metrics += _font_height(BODY_FONT_SIZE)
+	else:
 		var row_height := maxi(_font_height(NAME_FONT_SIZE),
 			maxi(_font_height(VALUE_FONT_SIZE), _font_height(BODY_FONT_SIZE))) + CARD_ROW_PAD_Y * 2
-		metrics += row_height * rows.size()
-	else:
-		metrics = _font_height(BODY_FONT_SIZE)
-	var message := 20 + 1 + _font_height(BODY_FONT_SIZE) * CARD_MESSAGE_LINES
-	var actions := 10 + BUTTON_HEIGHT
+		metrics += row_height * rows.size() + LINE_GAP * (rows.size() - 1)
+	var message := 2 * SECTION_GAP + 1 + _font_height(BODY_FONT_SIZE) * CARD_MESSAGE_LINES
+	var actions := 2 * SECTION_GAP + 1 + BUTTON_HEIGHT
 	return CARD_MARGIN_TOP + overview + metrics + message + actions + CARD_MARGIN_BOTTOM
 
 

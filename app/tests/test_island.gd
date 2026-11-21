@@ -55,6 +55,11 @@ func _run() -> void:
 	await _test_dock_enter_and_slide_out()
 	await _test_dock_back_after_pointer_leaves()
 	await _test_docked_strip_survives_samples()
+	await _test_strip_art()
+	await _test_strip_hover_is_visible()
+	await _test_docked_strip_follows_the_fold_set()
+	await _test_structure_fade()
+	await _test_event_effects()
 	await _test_edge_dock_off_releases_the_strip()
 	await _test_drag_threshold_and_click()
 	await _test_drag_persistence()
@@ -563,6 +568,322 @@ func _test_docked_strip_survives_samples() -> void:
 	check(island.row.get_child_count() > 0,
 		"the slide-out builds the row the strip never drew")
 	check(island.is_docked(), "sliding out keeps the dock state")
+	island.free()
+
+
+## A docked strip draws the accent line and one hairline per folded segment.
+##
+## The strip is the whole window when docked, and it used to be an empty slab:
+## the accent line says "the island is here", and the fold hairlines say how
+## much is waiting in the card. Every rect comes from `_strip_rect`, so the same
+## rules hold on all four edges and the geometry is asserted on each of them.
+func _test_strip_art() -> void:
+	var horizontal := Rect2i(100, 0, 200, Island.STRIP_THICKNESS)
+	var vertical := Rect2i(0, 400, Island.STRIP_THICKNESS, Island.STRIP_LENGTH)
+
+	# Top: the accent line hugs the inner (desktop-facing) bottom edge.
+	var top := Island.strip_art_rects(horizontal, "top", 0)
+	var top_line: Rect2i = top["line"]
+	check(top_line.end.y == horizontal.size.y,
+		"a top strip paints its accent line at the inner edge, got %s" % top_line)
+	check(top_line.size.y == Island.STRIP_LINE_PX,
+		"the resting accent line is 1 px, got %d" % top_line.size.y)
+	check(top_line.position.x == Island.STRIP_LINE_INSET
+		and top_line.end.x == horizontal.size.x - Island.STRIP_LINE_INSET,
+		"the line is inset from both caps, got %s" % top_line)
+	check((top["ticks"] as Array).is_empty(), "a strip with nothing folded draws no hairlines")
+
+	# Bottom: the line moves to the inner top edge, the mirror of the top dock.
+	var bottom_line: Rect2i = Island.strip_art_rects(horizontal, "bottom", 0)["line"]
+	check(bottom_line.position.y == 0, "a bottom strip paints its line at the top, got %s"
+		% bottom_line)
+	var left_line: Rect2i = Island.strip_art_rects(vertical, "left", 0)["line"]
+	check(left_line.position.x + left_line.size.x == vertical.size.x,
+		"a left strip paints its line at the inner right edge, got %s" % left_line)
+	var right_line: Rect2i = Island.strip_art_rects(vertical, "right", 0)["line"]
+	check(right_line.position.x == 0, "a right strip paints its line at the left, got %s"
+		% right_line)
+	check(vertical.size.x == Island.STRIP_THICKNESS, "the strip stays 16 px thick")
+
+	# Hover: the same line, heavier and opaque.
+	var hovered: Rect2i = Island.strip_art_rects(horizontal, "top", 0, true)["line"]
+	check(hovered.size.y == Island.STRIP_LINE_HOVER_PX,
+		"hovering thickens the line to 2 px, got %d" % hovered.size.y)
+	check(hovered.size.y > top_line.size.y, "the hovered line is visibly heavier")
+
+	# One hairline per folded segment.
+	for count in [1, 2, 3]:
+		var ticks: Array = Island.strip_art_rects(horizontal, "top", count)["ticks"]
+		check(ticks.size() == count,
+			"%d folded segments draw %d hairlines, got %d" % [count, count, ticks.size()])
+		for tick in ticks:
+			check((tick as Rect2i).position.y == Island.STRIP_DIVIDER_INSET
+				and (tick as Rect2i).end.y == horizontal.size.y - Island.STRIP_DIVIDER_INSET,
+				"a hairline is inset inside the strip, got %s" % tick)
+			check((tick as Rect2i).position.x > top_line.position.x
+				and (tick as Rect2i).position.x < top_line.end.x,
+				"a hairline stays inside the line's span, got %s" % tick)
+	# On a vertical strip the hairlines are horizontal bars.
+	var side_ticks: Array = Island.strip_art_rects(vertical, "left", 2)["ticks"]
+	check(side_ticks.size() == 2, "a vertical strip draws its hairlines too")
+	check((side_ticks[0] as Rect2i).size.y == Island.STRIP_DIVIDER_PX
+		and (side_ticks[0] as Rect2i).size.x == vertical.size.x - Island.STRIP_DIVIDER_INSET * 2,
+		"a vertical strip's hairline spans its thickness, got %s" % side_ticks[0])
+
+	# Live nodes: a docked island shows the line in the live accent colour.
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	island.accent = "green"
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island._enter_dock("left", work)
+	check(island.size.x == Island.STRIP_THICKNESS,
+		"the docked window is still 16 px thick, got %d" % island.size.x)
+	check(island._strip_art.visible, "the strip's artwork is shown while docked")
+	check(island._strip_line.visible, "the accent line is shown while docked")
+	var accent := island.accent_color()
+	check(island._strip_line.color.r == accent.r and island._strip_line.color.g == accent.g
+		and island._strip_line.color.b == accent.b,
+		"the line uses the current accent swatch, got %s" % island._strip_line.color)
+	check(is_equal_approx(island._strip_line.color.a, Island.STRIP_LINE_REST_ALPHA),
+		"the resting line is dimmed, got %f" % island._strip_line.color.a)
+	check(island._strip_line.size.x == Island.STRIP_LINE_PX,
+		"a left strip's line is 1 px wide at rest, got %d" % island._strip_line.size.x)
+	check(island.panel.offset_top == 0 and island.panel.offset_bottom == 0,
+		"the docked slab fills the 16 px strip instead of leaving a 4 px sliver")
+
+	# Hover: same geometry, full alpha and 2 px.
+	island._strip_hover = true
+	island._update_strip_art()
+	check(island._strip_line.size.x == Island.STRIP_LINE_HOVER_PX,
+		"a hovered strip's line thickens to 2 px, got %d" % island._strip_line.size.x)
+	check(island._strip_line.color.a == 1.0,
+		"a hovered strip's line is at full strength, got %f" % island._strip_line.color.a)
+
+	# The fold count follows `_folded_ids`: two folded metrics, two hairlines.
+	island._folded_ids = ["cpu", "mem"]
+	island._strip_hover = false
+	island._update_strip_art()
+	check(island._strip_ticks.size() == 2,
+		"two folded metrics draw two hairlines, got %d" % island._strip_ticks.size())
+	for tick in island._strip_ticks:
+		check((tick as ColorRect).color == island.theme_palette()["divider"],
+			"a hairline uses the style's divider tone")
+
+	# A slide-out hides the strip artwork and restores the capsule's inset.
+	island._slide_out()
+	check(not island._strip_art.visible, "the slide-out hides the strip artwork")
+	check(island.panel.offset_top == Island.CAPSULE_INSET
+		and island.panel.offset_bottom == -Island.CAPSULE_INSET,
+		"the capsule gets its inset back after the slide-out")
+	island.free()
+
+
+## The pointer entering the strip must light it for a beat before the hand-over.
+##
+## Entering used to call `_slide_out` in the same frame as the repaint, and the
+## slide-out hides `_strip_art`: the bright line and the 2 px width were written
+## to the nodes and never drawn. The beat is what makes the hover visible.
+func _test_strip_hover_is_visible() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island._enter_dock("top", work)
+	await process_frame
+	check(island._strip_art.visible, "the docked strip starts visible")
+	# Inject the pointer into the strip: headless has no real mouse, so without
+	# this the hover zone would read as outside and the hand-over could never be
+	# told apart from a broken one.
+	island.hover_cursor = func(): return island._strip_rect.position + Vector2i(2, 2)
+	check(island._cursor_in_hover_zone(),
+		"the injected pointer is inside the strip's hover zone")
+	check(island._strip_line.size.y == Island.STRIP_LINE_PX,
+		"a top strip's line is 1 px thick at rest, got %d" % island._strip_line.size.y)
+
+	# The pointer enters. The strip must light up and stay lit — the hand-over is
+	# scheduled, not immediate, so the artwork is still on screen this frame.
+	island._on_mouse_entered()
+	check(island._strip_hover, "entering the strip marks it hovered")
+	check(island._strip_art.visible,
+		"the strip is still drawn right after the pointer enters")
+	check(island._strip_line.size.y == Island.STRIP_LINE_HOVER_PX,
+		"a hovered strip's line thickens to 2 px, got %d" % island._strip_line.size.y)
+	check(island._strip_line.color.a == 1.0,
+		"a hovered strip's line is at full strength, got %f" % island._strip_line.color.a)
+	check(not island._hover_peek,
+		"the hand-over waits for its beat instead of opening the capsule immediately")
+	check(island._strip_lit_due > 0, "the hand-over is scheduled")
+
+	# Force the beat to elapse; the pointer is still inside, so the capsule opens.
+	island._strip_lit_due = 1
+	island._process(0.0)
+	check(island._hover_peek, "the capsule opens once the beat has passed")
+	check(not island._strip_art.visible, "the hand-over hides the strip artwork")
+
+	# Folding back rests the line again: a docked strip must never come back lit.
+	island._dock_back()
+	check(not island._strip_hover, "folding back clears the hovered state")
+	check(island._strip_line.color.a == Island.STRIP_LINE_REST_ALPHA
+		or island._strip_line.color.a < 1.0,
+		"the folded-back line is dimmed again")
+	island.free()
+
+
+## A reading that changes the fold set must redraw the strip's hairlines.
+##
+## While docked the row is not rebuilt, so `_folded_ids` used to keep whatever
+## the last visible row had folded: shrink the window and the strip kept drawing
+## the old count. The plan is now computed on every docked render without
+## building nodes.
+func _test_docked_strip_follows_the_fold_set() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island._enter_dock("top", work)
+	await process_frame
+	# A wide work area fits everything, so nothing is folded.
+	check(island._folded_ids.is_empty(),
+		"a wide strip folds nothing, got %s" % str(island._folded_ids))
+	check(island._strip_ticks.is_empty(), "no fold means no hairlines")
+
+	# Narrow the available width while docked: the same readings now have to
+	# fold, and the strip's hairline count must follow.
+	island.size = Vector2i(Island.MIN_WIDTH, island.size.y)
+	island.open(Rect2i(0, 0, Island.MIN_WIDTH + 8, 1040))
+	island._enter_dock("top", Rect2i(0, 0, Island.MIN_WIDTH + 8, 1040))
+	island._render()
+	check(not island._folded_ids.is_empty(),
+		"a narrow strip folds some metrics, got %s" % str(island._folded_ids))
+	check(island._strip_ticks.size() == island._folded_ids.size(),
+		"the strip draws one hairline per folded metric, got %d for %d"
+			% [island._strip_ticks.size(), island._folded_ids.size()])
+	island.free()
+
+
+## A structure change fades the new row in; a value change does not.
+##
+## The capsule re-renders once a second, so a fade on every render would blink
+## the island every second. The structural key is the segment set and fold split;
+## a sample that only changes readings keeps the key and skips the fade.
+func _test_structure_fade() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	island.apply_status(_status_for("12"))
+
+	# Settle after the first build, then let one value-only sample through.
+	await create_timer(0.2).timeout
+	var fades := island._fade_count
+	island.apply_status(_status_for("61"))
+	check(island._fade_count == fades,
+		"a value-only sample does not start a fade (%d -> %d)"
+		% [fades, island._fade_count])
+	check(island.row.modulate.a == 1.0,
+		"a value-only sample keeps the row opaque, got %f" % island.row.modulate.a)
+
+	# A segment added is a structure change: the new row starts transparent and
+	# reaches full opacity.
+	island.set_metrics(["cpu", "gpu"])
+	check(island._fade_count == fades + 1,
+		"adding a segment starts one fade, got %d" % island._fade_count)
+	check(island.row.modulate.a == 0.0,
+		"the new row starts fully transparent, got %f" % island.row.modulate.a)
+	check(Island.STRUCTURE_FADE_SECONDS >= 0.12 and Island.STRUCTURE_FADE_SECONDS <= 0.2,
+		"the fade is about 130 ms, got %.3f" % Island.STRUCTURE_FADE_SECONDS)
+	await create_timer(0.2).timeout
+	check(island.row.modulate.a == 1.0,
+		"the fade ends at full opacity, got %f" % island.row.modulate.a)
+
+	# A fold-level change (same segment set, different split) also fades: the
+	# capsule is much narrower here, so two metrics move into the chip.
+	fades = island._fade_count
+	var wide := island.work_area
+	island.work_area = Rect2i(0, 0, 260, 1040)
+	island.apply_status(_status_for("61"))
+	check(island._fade_count == fades + 1,
+		"a fold-level change starts a fade, got %d -> %d" % [fades, island._fade_count])
+	check(not island.folded_ids().is_empty(),
+		"the narrow capsule folded something, got %s" % [island.folded_ids()])
+	island.work_area = wide
+
+	# Removing a segment is a structure change in the other direction, and it fades
+	# exactly the same way: the "both add and remove" half of the contract.
+	fades = island._fade_count
+	island.set_metrics(["cpu"])
+	check(island._fade_count == fades + 1,
+		"removing a segment starts a fade, got %d -> %d" % [fades, island._fade_count])
+	await create_timer(0.2).timeout
+	check(island.row.modulate.a == 1.0, "the removal fade also ends opaque")
+	island.free()
+
+
+## A status document with a different CPU reading and the same segment set.
+func _status_for(cpu_text: String) -> Dictionary:
+	return {"segments": {
+		"cpu": {"id": "cpu", "state": "ok", "text": cpu_text + "%", "max_text": "888",
+			"label": "CPU", "severity": "", "value": float(cpu_text)},
+		"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
+			"label": "内存", "severity": "", "value": 61.0},
+	}}
+
+
+## Event effects: a reply arriving or the tier flipping pulses the capsule once,
+## and `event_effects: false` is a pure no-op.
+func _test_event_effects() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+
+	# Both public methods exist for main.gd to call.
+	check(island.has_method("notify_reply_arrived"), "the reply event is a public method")
+	check(island.has_method("notify_pricing_tier_changed"),
+		"the tier-switch event is a public method")
+
+	# Each event starts exactly one pulse, and the pulse is a real scale bump.
+	island.notify_reply_arrived()
+	check(island._pulse_count == 1, "a reply starts one pulse, got %d" % island._pulse_count)
+	island.notify_pricing_tier_changed()
+	check(island._pulse_count == 2,
+		"a tier switch starts its own pulse, got %d" % island._pulse_count)
+	await process_frame
+	check(island.panel.scale.x > 1.0 and island.panel.scale.x <= Island.EVENT_PULSE_SCALE + 0.001,
+		"the pulse scales the slab up, got %s" % island.panel.scale)
+	check(Island.EVENT_PULSE_SECONDS >= 0.12 and Island.EVENT_PULSE_SECONDS <= 0.16,
+		"the pulse lasts 120-160 ms, got %.3f" % Island.EVENT_PULSE_SECONDS)
+	await create_timer(0.25).timeout
+	check(island.panel.scale == Vector2.ONE,
+		"the pulse returns the slab to rest, got %s" % island.panel.scale)
+
+	# With event effects off, both methods are pure no-ops.
+	island.apply_settings({"event_effects": false})
+	var pulses := island._pulse_count
+	island.notify_reply_arrived()
+	island.notify_pricing_tier_changed()
+	await process_frame
+	check(island._pulse_count == pulses,
+		"event effects off starts no pulse, got %d -> %d" % [pulses, island._pulse_count])
+	check(island.panel.scale == Vector2.ONE,
+		"event effects off leaves the slab at rest, got %s" % island.panel.scale)
+	check(island._pulse_tween == null or not island._pulse_tween.is_valid(),
+		"event effects off creates no pulse tween")
 	island.free()
 
 

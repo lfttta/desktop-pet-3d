@@ -67,6 +67,35 @@ const DOCK_THRESHOLD := 40
 const STRIP_THICKNESS := 16
 ## Length of the strip along a left/right edge.
 const STRIP_LENGTH := 64
+## How long the strip stays lit before it hands the window over to the capsule.
+## The hand-over hides the strip's artwork in the same call, so without this
+## pause the hover brightness and the wider line would be set and hidden inside
+## one frame — visible in the node tree, never on screen.
+const STRIP_LIT_MS := 140
+## The strip's artwork: an accent line along the inner edge (the one facing the
+## desktop), plus one hairline per segment folded into the `+N` chip. Both are
+## derived from `_strip_rect`, so the same rules hold on all four edges.
+const STRIP_LINE_PX := 1
+const STRIP_LINE_HOVER_PX := 2
+## Alpha of the accent line at rest; the pointer takes it to full strength.
+const STRIP_LINE_REST_ALPHA := 0.72
+## Inset along the strip's long axis, so the line clears the 16 px pill's caps.
+const STRIP_LINE_INSET := 8
+const STRIP_DIVIDER_PX := 1
+const STRIP_DIVIDER_INSET := 3
+## The closest two fold hairlines may sit, so a very narrow strip never turns
+## its ticks into a solid block.
+const STRIP_TICK_MIN_SPACING := 6
+
+## Structural fade: a segment added, removed or folded/unfolded fades the new
+## row in from transparent. A value-only update does not, or a 1 Hz sample would
+## blink the capsule every second.
+const STRUCTURE_FADE_SECONDS := 0.13
+
+## Event pulse: a reply arriving or the pricing tier flipping scales the panel up
+## once and eases it back. The tween's duration is the whole effect.
+const EVENT_PULSE_SECONDS := 0.14
+const EVENT_PULSE_SCALE := 1.03
 
 const DOCK_EDGES := ["none", "top", "bottom", "left", "right"]
 
@@ -235,6 +264,10 @@ var config_path := ""
 var now_clock: Callable = Callable()
 ## Injectable text measurement. Invalid uses the theme's fallback font.
 var measure_text: Callable = Callable()
+## Injectable pointer position as a `Vector2i`. Invalid reads the real mouse: a
+## headless run has none, so the hover zone would always read as "outside" and a
+## test could not tell a working hand-over from a broken one.
+var hover_cursor: Callable = Callable()
 
 var panel: PanelContainer
 var row: HBoxContainer
@@ -264,12 +297,40 @@ var _config := {}
 var _scale_tween: Tween
 var _mode := "normal"
 var _hover_peek := false
+## Whether the pointer is over the capsule in normal mode, so an event pulse
+## returns the slab to the hover scale instead of snapping it back to 1.
+var _panel_hovered := false
 ## Deadline at which a slid-out strip folds back, or 0 when no fold is pending.
 var _dock_back_due := 0
 ## Where the docked strip sits while the capsule is slid out. Kept so the hover
 ## zone can cover both rects: the pointer must be able to travel from the strip
 ## to the capsule without falling into a gap that closes the peek under it.
 var _strip_rect := Rect2i()
+## The strip's own artwork, drawn from `_strip_rect` on every dock transition.
+## A `Control` holding plain `ColorRect`s rather than a texture: the geometry is
+## a line plus one hairline per folded segment, which is arithmetic, not an asset.
+var _strip_art: Control
+var _strip_line: ColorRect
+var _strip_ticks: Array = []
+## Whether the pointer is over the docked strip, which brightens its accent line.
+var _strip_hover := false
+## When this fires, the lit strip finishes handing over to the capsule. Zero
+## means no hand-over is pending.
+var _strip_lit_due := 0
+## Signature of the tick marks last built, so a hover or an unchanged sample
+## only repaints colours instead of freeing and rebuilding nodes.
+var _strip_tick_key := ""
+## Signature of the last rendered structure (segment set and fold split). A
+## render whose signature matches only changed values, so it must not fade; a
+## mismatch is a segment added/removed or a different fold level.
+var _structure_key := ""
+## Tween behind the 130 ms structural fade, and the event pulse.
+var _fade_tween: Tween
+var _pulse_tween: Tween
+## How many fades and pulses were started. Kept so a test can tell "did not run"
+## from "ran and was already over" without timing a tween.
+var _fade_count := 0
+var _pulse_count := 0
 
 
 func _init() -> void:
@@ -298,6 +359,18 @@ func _process(_delta: float) -> void:
 	if _save_due > 0 and Time.get_ticks_msec() >= _save_due:
 		_save_due = 0
 		write_config()
+	# The lit strip hands over to the capsule once its beat has passed. Cancelled
+	# if the pointer left during the beat, so a fast pass does not open the peek.
+	if _strip_lit_due > 0 and Time.get_ticks_msec() >= _strip_lit_due:
+		_strip_lit_due = 0
+		if _mode == "docked" and not _hover_peek and _cursor_in_hover_zone():
+			_hover_peek = true
+			_slide_out()
+			return
+		# The pointer is gone: drop the lit state so the strip rests again.
+		if _mode == "docked" and _strip_hover:
+			_strip_hover = false
+			_update_strip_art()
 	# A strip that slid out for a hover folds itself back once the pointer leaves
 	# and stays away for `DOCK_BACK_MS`. Without this the peek would stay open
 	# forever: `_on_mouse_exited` fires on the *capsule*, and the capsule has moved
@@ -357,6 +430,20 @@ func _ensure_nodes() -> void:
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(row)
+	# The docked strip's artwork. It sits above the panel because the strip is
+	# the window itself once docked, not a row a container lays out: the accent
+	# line and the fold hairlines are placed from `_strip_rect` in
+	# `_update_strip_art`. `mouse_filter` stays IGNORE so the panel underneath
+	# still receives the drag and hover events.
+	_strip_art = Control.new()
+	_strip_art.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_strip_art.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_strip_art.visible = false
+	add_child(_strip_art)
+	_strip_line = ColorRect.new()
+	_strip_line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_strip_line.visible = false
+	_strip_art.add_child(_strip_line)
 
 
 func _clear_row() -> void:
@@ -382,6 +469,12 @@ func _render() -> void:
 	_visible_segments = segments
 	if _mode == "docked" and not _hover_peek:
 		# The strip is showing; the row will be rebuilt when it slides out.
+		# The fold split still has to be *computed*, not just read: the strip draws
+		# one hairline per folded segment, and the set depends on the current
+		# readings and the available width. Planning without building keeps that
+		# cheap — no nodes are created for a row nobody will see.
+		_folded_ids = plan_row(segments, available_width(), _measure).get("folded", [])
+		_update_strip_art()
 		return
 	_render_row()
 
@@ -391,6 +484,11 @@ func _render() -> void:
 ## Separate from `_render` because `_slide_out` needs it without the dock gate:
 ## while the strip is showing nothing is built, so the first slide-out has to
 ## construct the row before it can know how big the capsule will be.
+##
+## A build whose segment set and fold split match the previous one only changed
+## readings, so it replaces the text without a fade. A mismatch means a segment
+## appeared, disappeared or crossed the fold line, and that one fades the new row
+## in from transparent (`STRUCTURE_FADE_SECONDS`).
 func _render_row(apply_size := true) -> void:
 	var available := available_width()
 	var plan := plan_row(_visible_segments, available, _measure)
@@ -398,6 +496,37 @@ func _render_row(apply_size := true) -> void:
 	_render_plan(_visible_segments, plan)
 	if apply_size:
 		_fit_width(plan)
+	_track_structure(plan)
+
+
+## Fades the freshly built row in when the plan's structure changed.
+##
+## The first build has no earlier row to succeed, so it appears at full strength:
+## a startup fade would be a flash of an empty capsule on every launch.
+func _track_structure(plan: Dictionary) -> void:
+	var key := plan_structure_key(plan)
+	if key == _structure_key:
+		return
+	var first := _structure_key.is_empty()
+	_structure_key = key
+	if first or not _built:
+		return
+	_fade_count += 1
+	row.modulate.a = 0.0
+	if _fade_tween != null and _fade_tween.is_valid():
+		_fade_tween.kill()
+	_fade_tween = create_tween()
+	_fade_tween.tween_property(row, "modulate:a", 1.0, STRUCTURE_FADE_SECONDS)
+
+
+## The structural identity of one row plan: the segment ids shown and the ids
+## folded into the chip. Readings and severities are deliberately absent — they
+## change every second and must not be mistaken for a new structure.
+##
+## Static so the rule can be asserted without a window.
+static func plan_structure_key(plan: Dictionary) -> String:
+	return "%s|%s" % [",".join(PackedStringArray(plan.get("visible", []))),
+		",".join(PackedStringArray(plan.get("folded", [])))]
 
 
 ## The metric ids the current plan folded into the `+N` chip.
@@ -987,6 +1116,13 @@ func _render_clock() -> void:
 	var text := ""
 	if info_mode == "balance_tier":
 		text = pricing_tier_text(_now())
+		# The tier is the one primary text that flips on its own schedule, so the
+		# bounce hangs off this comparison rather than off the render: a sample
+		# arriving with an unchanged tier must stay silent, and the very first
+		# reading has no earlier tier to have switched from.
+		if not _last_tier_key.is_empty() and text != _last_tier_key:
+			notify_pricing_tier_changed()
+		_last_tier_key = text
 	else:
 		var now := _now()
 		text = format_clock(int(now.get("hour", 0)), int(now.get("minute", 0)))
@@ -1270,6 +1406,57 @@ static func strip_rect_for(rect: Rect2i, edge: String, work: Rect2i) -> Rect2i:
 	return rect
 
 
+## The strip's artwork, derived from the strip's rect.
+##
+## Two pieces, both sized from the rect and the edge:
+##
+## - `line`: the accent band along the *inner* edge, the one facing the desktop.
+##   A top dock paints it at the bottom of the strip, a left dock at the right
+##   side. It is `STRIP_LINE_PX` thick at rest and `STRIP_LINE_HOVER_PX` while
+##   the pointer is on the strip, because "visible" and "noticed" are two weights.
+## - `ticks`: one hairline per segment folded into the capsule's `+N` chip, spread
+##   along the long axis. They say how much is waiting in the card, which is the
+##   only thing a 16 px strip can honestly report.
+##
+## The rects are relative to the strip's own top-left corner, which is the space
+## `_strip_art` covers (the window *is* the strip when docked). A strip too short
+## for the insets returns empty rects rather than clamped slivers. Static so the
+## geometry can be asserted without a window.
+static func strip_art_rects(strip: Rect2i, edge: String, folded: int,
+		hover := false) -> Dictionary:
+	var empty := {"line": Rect2i(), "ticks": []}
+	if strip.size.x <= 0 or strip.size.y <= 0:
+		return empty
+	var horizontal := edge == "top" or edge == "bottom"
+	var thickness := STRIP_LINE_HOVER_PX if hover else STRIP_LINE_PX
+	var length := strip.size.x if horizontal else strip.size.y
+	var span := length - STRIP_LINE_INSET * 2
+	if span <= 0:
+		return empty
+	var line: Rect2i
+	if horizontal:
+		var y := strip.size.y - thickness if edge == "top" else 0
+		line = Rect2i(STRIP_LINE_INSET, y, span, thickness)
+	else:
+		var x := strip.size.x - thickness if edge == "left" else 0
+		line = Rect2i(x, STRIP_LINE_INSET, thickness, span)
+	# Fold counts are small (the chip only ever collects metrics), but a narrow
+	# strip still must not turn its ticks into a solid block: above this capacity
+	# the strip shows the first `capacity` and the chip's number carries the rest.
+	var capacity := maxi(1, int(span / float(STRIP_TICK_MIN_SPACING)))
+	var ticks: Array = []
+	var visible := mini(maxi(0, folded), capacity)
+	for index in visible:
+		var centre := STRIP_LINE_INSET + span * (float(index) + 0.5) / float(visible)
+		if horizontal:
+			ticks.append(Rect2i(int(centre), STRIP_DIVIDER_INSET, STRIP_DIVIDER_PX,
+				strip.size.y - STRIP_DIVIDER_INSET * 2))
+		else:
+			ticks.append(Rect2i(STRIP_DIVIDER_INSET, int(centre),
+				strip.size.x - STRIP_DIVIDER_INSET * 2, STRIP_DIVIDER_PX))
+	return {"line": line, "ticks": ticks}
+
+
 ## The capsule's rect when it slides out of a docked strip.
 static func docked_capsule_rect_for(strip: Rect2i, edge: String, work: Rect2i,
 		capsule_size: Vector2i) -> Rect2i:
@@ -1301,6 +1488,8 @@ static func docked_capsule_rect_for(strip: Rect2i, edge: String, work: Rect2i,
 func _release_dock() -> void:
 	_hover_peek = false
 	_dock_back_due = 0
+	_strip_lit_due = 0
+	_strip_hover = false
 	if _strip_rect.size.x > 0:
 		var work := _current_work_area()
 		var capsule_size := Vector2i(maxi(MIN_WIDTH, row_width(compose_segments(), _measure)),
@@ -1327,6 +1516,10 @@ func _enter_dock(edge: String, work: Rect2i) -> void:
 	_mode = "docked"
 	_hover_peek = false
 	_dock_back_due = 0
+	_strip_hover = false
+	# A drag can end with the pointer still inside the old capsule; the hover
+	# scale no longer applies once the capsule is a strip.
+	_panel_hovered = false
 	dock_edge = edge
 	var strip := strip_rect_for(Rect2i(position, size), edge, work)
 	_strip_rect = strip
@@ -1336,6 +1529,7 @@ func _enter_dock(edge: String, work: Rect2i) -> void:
 
 
 func _apply_normal_geometry() -> void:
+	_panel_hovered = false
 	_apply_strip_visual(false)
 	_scale_to(1.0)
 
@@ -1344,8 +1538,81 @@ func _apply_strip_visual(strip: bool) -> void:
 	if not _built:
 		return
 	panel.visible = true
+	# The strip is the window itself, so the slab fills it: a panel still inset
+	# by `CAPSULE_INSET` on both sides would be a 4 px sliver inside a 16 px
+	# strip, and the strip would read as empty no matter what is drawn on it.
+	panel.offset_top = 0 if strip else CAPSULE_INSET
+	panel.offset_bottom = 0 if strip else -CAPSULE_INSET
 	for child in row.get_children():
 		child.visible = not strip
+	_strip_art.visible = strip
+	if strip:
+		_update_strip_art()
+
+
+## Rebuilds the strip's line and fold hairlines from `_strip_rect`.
+##
+## The node tree is reused rather than recreated: only the counts change, and a
+## sample arriving once a second must not churn nodes on a window that is 16 px
+## tall. The hairlines are keyed by the strip's size, edge and fold count, so a
+## hover or an unchanged sample repaints colours and touches no nodes.
+func _update_strip_art() -> void:
+	if not _built or _strip_art == null:
+		return
+	# `strip_art_rects` returns rects in the strip's local space (it reads the
+	# rect's size, not its screen origin), which is exactly the space `_strip_art`
+	# covers: when docked the window *is* the strip. No coordinate is written
+	# down that did not come from `_strip_rect`.
+	var rects := strip_art_rects(_strip_rect, dock_edge,
+		_folded_ids.size(), _strip_hover)
+	var line: Rect2i = rects["line"]
+	_strip_line.color = _strip_line_color()
+	_strip_line.position = Vector2(line.position)
+	_strip_line.size = Vector2(line.size)
+	_strip_line.visible = line.size.x > 0 and line.size.y > 0
+	# The ticks depend only on the strip's size and the fold count, never on the
+	# hover: keying on both means a sample that leaves the fold set alone costs
+	# no node work, while a hover only repaints the line.
+	var key := "%d:%d:%s:%d" % [_strip_rect.size.x, _strip_rect.size.y, dock_edge,
+		_folded_ids.size()]
+	if key == _strip_tick_key:
+		for tick in _strip_ticks:
+			(tick as ColorRect).color = _strip_tick_color()
+		return
+	_strip_tick_key = key
+	for tick in _strip_ticks:
+		_strip_art.remove_child(tick)
+		tick.queue_free()
+	_strip_ticks = []
+	for raw in rects["ticks"]:
+		var span: Rect2i = raw
+		var tick := ColorRect.new()
+		tick.color = _strip_tick_color()
+		tick.position = Vector2(span.position)
+		tick.size = Vector2(span.size)
+		tick.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_strip_art.add_child(tick)
+		_strip_ticks.append(tick)
+
+
+## The accent line's colour: the live accent swatch, dimmed at rest and at full
+## strength while the pointer is over the strip.
+##
+## The lit state is what `_on_mouse_entered` paints before it hands the window
+## over to the capsule, so it is visible for exactly the frames up to that
+## hand-over. Keeping the rule here — rather than branching in the caller — means
+## a future peek-less dock (a strip that stays put under the pointer) already
+## lights up correctly.
+func _strip_line_color() -> Color:
+	var swatch := accent_color()
+	swatch.a = 1.0 if _strip_hover else STRIP_LINE_REST_ALPHA
+	return swatch
+
+
+## The fold hairlines' colour: the style's divider tone, which is what the same
+## rule already uses inside the capsule.
+func _strip_tick_color() -> Color:
+	return theme_palette()["divider"]
 
 
 # -- hover ------------------------------------------------------------------
@@ -1354,6 +1621,11 @@ func _scale_to(target: float) -> void:
 	if not _built:
 		return
 	panel.pivot_offset = Vector2(panel.size.x / 2.0, panel.size.y / 2.0)
+	# A hover change outranks an in-flight event pulse: the pointer's state is the
+	# one the user is actively holding, so the pulse yields rather than fighting
+	# for the same property.
+	if _pulse_tween != null and _pulse_tween.is_valid():
+		_pulse_tween.kill()
 	if _scale_tween != null and _scale_tween.is_valid():
 		_scale_tween.kill()
 	_scale_tween = create_tween()
@@ -1361,19 +1633,27 @@ func _scale_to(target: float) -> void:
 
 
 func _on_mouse_entered() -> void:
-	if _mode == "docked" and not _hover_peek:
-		_hover_peek = true
-		_slide_out()
+	if _mode == "docked" and not _hover_peek and _strip_lit_due == 0:
+		# The strip is only 16 px tall, so the pointer entering it is itself the
+		# signal that the line should come to full strength. The payload lights the
+		# strip now and schedules the hand-over a beat later: `_slide_out` hides
+		# `_strip_art` in the same call, so doing both in one frame would paint a
+		# colour that is never drawn.
+		_strip_hover = true
+		_update_strip_art()
+		_strip_lit_due = Time.get_ticks_msec() + STRIP_LIT_MS
 		return
 	# Hover feedback is optional: an ambient capsule that keeps perfectly still
 	# is what some users want, and a growing window under a resting pointer is
 	# distracting on a large screen.
 	if _mode != "docked" and hover_feedback:
+		_panel_hovered = true
 		_scale_to(HOVER_SCALE)
 
 
 func _on_mouse_exited() -> void:
 	if _mode != "docked":
+		_panel_hovered = false
 		if hover_feedback:
 			_scale_to(1.0)
 		return
@@ -1382,6 +1662,62 @@ func _on_mouse_exited() -> void:
 	# and produces a 1 s oscillation. `_process` re-checks the real pointer
 	# position instead, so the fold only happens once the pointer has left.
 	_dock_back_due = 0
+	_strip_hover = false
+	# Only the line's colour changes, and only when the strip is still the visible
+	# face: with the peek open the artwork is hidden and this is a no-op.
+	if _strip_art != null and _strip_art.visible:
+		_update_strip_art()
+
+
+# -- events -----------------------------------------------------------------
+
+
+## A chat reply has arrived: pulse the capsule once when event effects are on.
+##
+## `main.gd` owns the moment (it sees the assistant's reply before anything else
+## does); this window owns how a pulse looks, so the rule cannot drift between
+## the signal's source and the animation. With `event_effects` off this is a
+## pure no-op: no tween, no scale change, not even a counter bump.
+func notify_reply_arrived() -> void:
+	_event_pulse()
+
+
+## The pricing tier flipped between peak and idle: the same pulse as a reply.
+## Kept as its own method so the caller reads as the event, not as the mechanism.
+func notify_pricing_tier_changed() -> void:
+	_event_pulse()
+
+
+## One short scale-up and back on the capsule's slab.
+##
+## Scaling `panel` rather than the window because a native window has no scale
+## property, and the panel is the slab the eye reads as "the island". The tween
+## is replaced rather than stacked: two pulses arriving together must look like
+## one pulse, not like a taller one.
+func _event_pulse() -> void:
+	if not event_effects or not _built:
+		return
+	_pulse_count += 1
+	var base := _pulse_base_scale()
+	panel.pivot_offset = Vector2(panel.size.x / 2.0, panel.size.y / 2.0)
+	if _pulse_tween != null and _pulse_tween.is_valid():
+		_pulse_tween.kill()
+		panel.scale = Vector2.ONE * base
+	_pulse_tween = create_tween()
+	_pulse_tween.tween_property(panel, "scale",
+		Vector2(EVENT_PULSE_SCALE, EVENT_PULSE_SCALE) * base,
+		EVENT_PULSE_SECONDS * 0.4)
+	_pulse_tween.tween_property(panel, "scale", Vector2.ONE * base,
+		EVENT_PULSE_SECONDS * 0.6)
+
+
+## The scale a pulse should return the panel to: the hover scale when the pointer
+## is already enlarging the capsule, one otherwise. A pulse must not cancel a
+## hover the pointer is still holding.
+func _pulse_base_scale() -> float:
+	if _mode != "docked" and hover_feedback and _panel_hovered:
+		return HOVER_SCALE
+	return 1.0
 
 
 ## Whether the pointer is inside either part of a docked island.
@@ -1393,7 +1729,13 @@ func _on_mouse_exited() -> void:
 func _cursor_in_hover_zone() -> bool:
 	if _mode != "docked":
 		return false
-	var cursor := DisplayServer.mouse_get_position()
+	var cursor: Variant = DisplayServer.mouse_get_position()
+	if hover_cursor.is_valid():
+		# Tests inject the pointer; a headless run has no real mouse and would
+		# otherwise report "outside" no matter where the hover zone is.
+		cursor = hover_cursor.call()
+	if not (cursor is Vector2i):
+		return false
 	if Rect2i(position, size).has_point(cursor):
 		return true
 	if _strip_rect.size.x > 0 and _strip_rect.has_point(cursor):
@@ -1424,6 +1766,10 @@ func _slide_out() -> void:
 func _dock_back() -> void:
 	_hover_peek = false
 	_dock_back_due = 0
+	_strip_lit_due = 0
+	# The fold only runs once the pointer has been outside the hover zone for
+	# `DOCK_BACK_MS`, so the strip comes back unlit.
+	_strip_hover = false
 	var work := _current_work_area()
 	var strip := _strip_rect if _strip_rect.size.x > 0 \
 		else strip_rect_for(Rect2i(position, size), dock_edge, work)

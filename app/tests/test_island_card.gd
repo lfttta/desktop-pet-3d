@@ -31,6 +31,7 @@ func _run() -> void:
 	_test_card_rect()
 	_test_width_rules()
 	await _test_regions()
+	await _test_spacing()
 	await _test_actions()
 	await _test_auto_collapse()
 	print("ISLAND_CARD_TESTS checks=", checks, " failures=", failures)
@@ -271,6 +272,140 @@ func _assert_height_fits(card: Object) -> void:
 	check(needed <= declared,
 		"the declared height covers the built content (declared %d, needs %d)"
 		% [declared, needed])
+
+
+# -- spacing --------------------------------------------------------------
+
+
+## The reference card's rhythm: 10 px between one group and the next, 3 px
+## between two lines of the same group.
+##
+## The two constants are checked by value, and then the tree Godot actually
+## laid out is measured — a constant that nothing honours would still pass the
+## value check, so the gaps below are read from `position`/`size`.
+func _test_spacing() -> void:
+	check(Card.SECTION_GAP == 10,
+		"the gap between groups is 10 px, got %d" % Card.SECTION_GAP)
+	check(Card.LINE_GAP == 3,
+		"the gap between lines of one group is 3 px, got %d" % Card.LINE_GAP)
+
+	# A group with more than one row: its rows are one group, not one group each.
+	var many := _make_card()
+	await process_frame
+	_seed_metrics(many, 5)
+	many.visible = true
+	many.refresh()
+	await process_frame
+	await process_frame
+	_assert_group_gaps(many, "a five-row card")
+	_assert_line_gaps(many, "a five-row card")
+	_assert_measured_height(many, "a five-row card")
+	var row_height: int = many.panel.get_child(0).get_child(2).get_child(0).size.y
+
+	# A group with exactly one row: the same rhythm around it, and no extra or
+	# missing level because the group has fewer children.
+	var one := _make_card()
+	await process_frame
+	_seed_metrics(one, 1)
+	one.visible = true
+	one.refresh()
+	await process_frame
+	await process_frame
+	_assert_group_gaps(one, "a one-row card")
+	_assert_line_gaps(one, "a one-row card")
+	_assert_measured_height(one, "a one-row card")
+
+	# Four more metric rows must add exactly four line-height-plus-gap steps:
+	# if a row were its own group, the difference would carry section gaps.
+	var extra: int = many.size.y - one.size.y
+	check(extra == 4 * (row_height + Card.LINE_GAP),
+		"four more rows add %d px (%d+%d each), got %d"
+		% [4 * (row_height + Card.LINE_GAP), row_height, Card.LINE_GAP, extra])
+
+	# The no-metrics placeholder is still a group, so it keeps one section gap
+	# on each side of its divider instead of collapsing them. An empty declared
+	# metric list is what reaches that branch; a status without a list falls back
+	# to the default four rows.
+	var empty := _make_card()
+	await process_frame
+	empty.status = {"metrics": [], "segments": {}}
+	empty.primary_text = "09:05"
+	empty.tier_text = ""
+	empty.status_word = "空闲"
+	empty.last_message = ""
+	empty.visible = true
+	empty.refresh()
+	await process_frame
+	await process_frame
+	_assert_group_gaps(empty, "a no-metrics card")
+	_assert_line_gaps(empty, "a no-metrics card")
+	_assert_measured_height(empty, "a no-metrics card")
+	check(empty.panel.get_child(0).get_child(2).get_child_count() == 1,
+		"a no-metrics card puts the placeholder inside the metrics group")
+	many.free()
+	one.free()
+	empty.free()
+
+
+## Fills the card with `count` healthy metric rows.
+func _seed_metrics(card: Object, count: int) -> void:
+	var ids := ["cpu", "mem", "network", "gpu", "fps"]
+	var chosen: Array = ids.slice(0, count)
+	var segments := {}
+	for id in chosen:
+		segments[id] = {"id": id, "state": "ok", "text": "12%", "max_text": "888",
+			"label": id, "reason": "", "sampled_at": 0.0}
+	card.status = {"sampled_at": 0.0, "metrics": chosen, "segments": segments}
+	card.primary_text = "09:05"
+	card.tier_text = "空闲 → 09:00"
+	card.status_word = "空闲"
+	card.last_message = ""
+
+
+## The column lays out overview / divider / metrics / divider / message /
+## divider / actions. Every pair of neighbours must be a full section gap, and
+## the groups must stay groups: the count is part of the contract, because a
+## per-row child would turn a five-row metrics block into five sections.
+func _assert_group_gaps(card: Object, label: String) -> void:
+	var column: Control = card.panel.get_child(0)
+	var children := column.get_children()
+	check(children.size() == 7,
+		"%s has overview, divider, metrics, divider, message, divider, actions (got %d)"
+		% [label, children.size()])
+	for index in range(children.size() - 1):
+		var above: Control = children[index]
+		var below: Control = children[index + 1]
+		var gap := int(below.position.y) - int(above.position.y + above.size.y)
+		check(gap == Card.SECTION_GAP,
+			"%s: %s to %s is a section gap (got %d, want %d)"
+			% [label, above.get_class(), below.get_class(), gap, Card.SECTION_GAP])
+
+
+## Inside the overview and inside the metrics group, adjacent lines sit one
+## line gap apart, whether the group holds one row or five.
+func _assert_line_gaps(card: Object, label: String) -> void:
+	var column: Control = card.panel.get_child(0)
+	check(column.get_child(2).get_children().size() >= 1,
+		"%s: the metrics group holds its rows" % label)
+	for group_index in [0, 2]:
+		var lines: Array = column.get_child(group_index).get_children()
+		for index in range(lines.size() - 1):
+			var above: Control = lines[index]
+			var below: Control = lines[index + 1]
+			var gap := int(below.position.y) - int(above.position.y + above.size.y)
+			check(gap == Card.LINE_GAP,
+				"%s: line %d to %d of group %d is a line gap (got %d, want %d)"
+				% [label, index, index + 1, group_index, gap, Card.LINE_GAP])
+
+
+## `refresh` sizes the window from the panel's measured minimum, not from a
+## prediction; that is the path that keeps the action row from being clipped.
+func _assert_measured_height(card: Object, label: String) -> void:
+	var declared: int = card.size.y
+	var needed: int = int(ceil(card.panel.get_combined_minimum_size().y))
+	check(declared == needed,
+		"%s: the window height is the measured minimum (declared %d, measured %d)"
+		% [label, declared, needed])
 
 
 # -- actions --------------------------------------------------------------

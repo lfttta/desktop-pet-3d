@@ -933,9 +933,12 @@ func _build_basic_page() -> void:
 func _build_island_section(page: VBoxContainer) -> void:
 	_section(page, "灵动岛")
 	island_enabled = CheckButton.new()
-	island_enabled.text = "显示灵动岛"
+	# Three lines used to say 灵动岛: the group heading, this row label, and the
+	# toggle text. The row now names what the switch does and the toggle says
+	# which way it is pointing.
+	island_enabled.text = "在桌面顶部显示"
 	island_enabled.toggled.connect(func(_on: bool): _refresh_island_controls())
-	_row(page, "灵动岛", island_enabled)
+	_row(page, "顶部胶囊", island_enabled)
 	island_show_info = CheckButton.new()
 	island_show_info.text = "显示主信息"
 	_row(page, "主信息", island_show_info)

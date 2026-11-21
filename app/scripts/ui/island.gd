@@ -496,7 +496,57 @@ func _render_row(apply_size := true) -> void:
 	_render_plan(_visible_segments, plan)
 	if apply_size:
 		_fit_width(plan)
+		# The nodes were created a statement ago, so the container has not
+		# computed its minimum size yet: `_fit_width` reads a number that is still
+		# zero for the new children and sizes the window from the estimate alone.
+		# Correcting after the layout settles is what keeps the row inside it.
+		_fit_settle_rounds = 0
+		_fit_width_deferred()
 	_track_structure(plan)
+
+
+## Re-checks the window against the layout once the tree has laid itself out.
+##
+## Guarded by a flag rather than a plain `call_deferred`: samples arrive once a
+## second and each render would otherwise queue another correction on top of the
+## last one, which is the same work done several frames late.
+var _fit_deferred := false
+
+func _fit_width_deferred() -> void:
+	if _fit_deferred:
+		return
+	_fit_deferred = true
+	_settle_minimum_width.call_deferred()
+
+
+func _settle_minimum_width() -> void:
+	_fit_deferred = false
+	if not _built or _mode == "docked" or panel == null:
+		return
+	var needed := int(panel.get_combined_minimum_size().x)
+	var height := CAPSULE_HEIGHT + CAPSULE_INSET * 2
+	if needed <= size.x:
+		return
+	var previous := size.x
+	size = Vector2i(needed, height)
+	if work_area.size.x > 0:
+		position.x = anchored_x(position.x, previous, needed,
+			work_area.position.x, work_area.size.x)
+		_clamp_to_work(work_area)
+	# Growing the window re-lays the row out, and a row that was previously
+	# squeezed may now want its full width — so the correction has to be able to
+	# run again. Bounded by the cap so a pair of measurements that disagree by a
+	# pixel cannot ping-pong for the life of the process.
+	if _fit_settle_rounds < FIT_SETTLE_MAX_ROUNDS:
+		_fit_settle_rounds += 1
+		_fit_width_deferred()
+	else:
+		_fit_settle_rounds = 0
+
+
+## How many deferred corrections have run since the row was last rebuilt.
+var _fit_settle_rounds := 0
+const FIT_SETTLE_MAX_ROUNDS := 3
 
 
 ## Fades the freshly built row in when the plan's structure changed.

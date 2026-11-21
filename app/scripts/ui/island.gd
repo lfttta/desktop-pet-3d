@@ -105,7 +105,11 @@ const DOCK_EDGES := ["none", "top", "bottom", "left", "right"]
 ## press-and-release is a click. Matches Qt's default start distance, which is
 ## what the reference implementation used.
 const DRAG_THRESHOLD := 10
-const HOVER_SCALE := 1.02
+## How far the hovered slab is lifted towards its text colour. Small on purpose:
+## the acknowledgement should be noticed only if the pointer is already there.
+const HOVER_LIGHTEN := 0.12
+## Kept for the event pulse, which is a deliberate animation rather than ambient
+## feedback and may still scale briefly.
 const HOVER_SECONDS := 0.12
 ## How long a slid-out strip stays open after the pointer leaves before it folds
 ## back. The reference implementation used 800 ms, and the value matters: too short
@@ -195,22 +199,22 @@ const ELLIPSIS := "…"
 ## Width samples, mirroring `service/island/segments.py`. Duplicated here because
 ## the capsule measures before the first status arrives: an empty capsule must
 ## already be as wide as one with a full reading, or the first sample resizes it.
+##
+## CPU, GPU and memory are gone: the capsule keeps the clock, network throughput,
+## the balance and the status dot. The `fps` entry stays as a declared-but-unfed
+## placeholder — its reason is the privacy red line, not a missing reading.
 const MAX_TEXT := {
-	"cpu": "888",
-	"mem": "888",
-	"gpu": "100",
 	"fps": "9999+",
 	"network": "↓1023M ↑1023M 999ms",
 }
 const LABELS := {
-	"cpu": "CPU",
-	"mem": "内存",
-	"gpu": "GPU",
 	"fps": "FPS",
 	"network": "",
 }
-const PERCENT_SEGMENTS := ["cpu", "mem", "gpu"]
-const METRIC_ORDER := ["network", "cpu", "mem", "gpu", "fps"]
+## Segments whose reading is a percentage with its own unit box. Network is a
+## text slot and fps never carries a number, so this is empty by design now.
+const PERCENT_SEGMENTS := []
+const METRIC_ORDER := ["network", "fps"]
 ## Worst-case primary text per mode, used to keep the clock column fixed.
 const PRIMARY_SAMPLES := {
 	"time": "88:88",
@@ -225,7 +229,7 @@ const PRIMARY_ELIDE_PX := 96
 
 ## The metric segments the user wants, in display order. Mirrors
 ## `island.metrics` in the settings document.
-var metric_ids: Array = ["cpu", "mem", "network", "gpu"]
+var metric_ids: Array = ["network"]
 var show_info := true
 var show_status := true
 var info_mode := "time"
@@ -709,22 +713,24 @@ func status_segment() -> Dictionary:
 	}
 
 
-## The dot's five-state answer for the current reading.
+## The dot's four-state answer for the current reading.
 ##
-## Priority is error > working > hidden > done > idle, so an alarm is never hidden
-## by a transient state and a "just finished" green never covers the hollow ring
-## that is the only signal saying the pet is gone.
+## Priority is error > hidden > done > idle, so an alarm is never hidden by a
+## transient state and a "just finished" green never covers the hollow ring that
+## is the only signal saying the pet is gone.
+##
+## The reading it judges is the network segment — the one metric that is still
+## sampled. It used to judge the CPU percentage, which is gone; "the machine is
+## busy" is a claim this capsule can no longer make.
 func dot_state() -> String:
 	var entries: Variant = status.get("segments")
-	var cpu: Variant = null
+	var net: Variant = null
 	if entries is Dictionary:
-		cpu = (entries as Dictionary).get("cpu")
-	var cpu_state := "unknown"
-	var cpu_value: Variant = null
-	if cpu is Dictionary:
-		cpu_state = String((cpu as Dictionary).get("state", "unknown"))
-		cpu_value = (cpu as Dictionary).get("value")
-	return StatusDot.resolve(cpu_state, cpu_value, pet_visible, since_sample_ms())
+		net = (entries as Dictionary).get("network")
+	var net_state := "unknown"
+	if net is Dictionary:
+		net_state = String((net as Dictionary).get("state", "unknown"))
+	return StatusDot.resolve(net_state, pet_visible, since_sample_ms())
 
 
 ## Milliseconds since the last readable sample arrived, or -1 when none has.
@@ -1606,7 +1612,7 @@ func _enter_dock(edge: String, work: Rect2i) -> void:
 func _apply_normal_geometry() -> void:
 	_panel_hovered = false
 	_apply_strip_visual(false)
-	_scale_to(1.0)
+	_hover_light(false)
 
 
 func _apply_strip_visual(strip: bool) -> void:
@@ -1692,19 +1698,37 @@ func _strip_tick_color() -> Color:
 
 # -- hover ------------------------------------------------------------------
 
-func _scale_to(target: float) -> void:
-	if not _built:
+## The hover acknowledgement, as a colour change rather than a size change.
+##
+## This used to scale the panel to 1.02. A pointer crossing the capsule on its way
+## somewhere else made the island visibly grow and shift, which reads as the
+## island moving away from the mouse — and because the capsule is always-on-top at
+## the top of the screen, that happened constantly, not on purpose. Scaling a
+## `PRESET_FULL_RECT` panel also pushes its own content past the window edges, so
+## the effect was never as clean as 2% suggests.
+##
+## Brightening the slab is the same "I see you" without touching geometry: the
+## window keeps its rect, so nothing can appear to flee a moving pointer.
+func _hover_light(on: bool) -> void:
+	if not _built or not hover_feedback or _panel_style == null:
 		return
-	panel.pivot_offset = Vector2(panel.size.x / 2.0, panel.size.y / 2.0)
-	# A hover change outranks an in-flight event pulse: the pointer's state is the
-	# one the user is actively holding, so the pulse yields rather than fighting
-	# for the same property.
 	if _pulse_tween != null and _pulse_tween.is_valid():
 		_pulse_tween.kill()
 	if _scale_tween != null and _scale_tween.is_valid():
 		_scale_tween.kill()
-	_scale_tween = create_tween()
-	_scale_tween.tween_property(panel, "scale", Vector2(target, target), HOVER_SECONDS)
+	var palette := theme_palette()
+	var target: Color = palette["background"]
+	if on:
+		# Lifting the background a few percent towards its own text colour is
+		# enough to register at a glance on both the dark and the light style.
+		target = target.lightened(HOVER_LIGHTEN)
+	_panel_style.bg_color = target
+	if _glass_sheen != null:
+		# The resting alpha is what `restyle` sets; the lit state lifts it. Both go
+		# through the same clamp so the opacity setting keeps applying to whatever
+		# the pointer is doing.
+		var rest := 0.55 * IslandTheme.clamp_opacity(opacity)
+		_glass_sheen.color = Color(1, 1, 1, minf(1.0, rest + 0.12) if on else rest)
 
 
 func _on_mouse_entered() -> void:
@@ -1718,19 +1742,19 @@ func _on_mouse_entered() -> void:
 		_update_strip_art()
 		_strip_lit_due = Time.get_ticks_msec() + STRIP_LIT_MS
 		return
-	# Hover feedback is optional: an ambient capsule that keeps perfectly still
-	# is what some users want, and a growing window under a resting pointer is
-	# distracting on a large screen.
+	# Hover feedback is optional and off by default: an ambient capsule that keeps
+	# perfectly still is what most users want, and growing under a resting pointer
+	# is distracting on a large screen.
 	if _mode != "docked" and hover_feedback:
 		_panel_hovered = true
-		_scale_to(HOVER_SCALE)
+		_hover_light(true)
 
 
 func _on_mouse_exited() -> void:
 	if _mode != "docked":
 		_panel_hovered = false
 		if hover_feedback:
-			_scale_to(1.0)
+			_hover_light(false)
 		return
 	# Docked: clearing `_hover_peek` here would fold the capsule back while the
 	# pointer is still over the slid-out body, which immediately re-opens the peek
@@ -1786,12 +1810,9 @@ func _event_pulse() -> void:
 		EVENT_PULSE_SECONDS * 0.6)
 
 
-## The scale a pulse should return the panel to: the hover scale when the pointer
-## is already enlarging the capsule, one otherwise. A pulse must not cancel a
-## hover the pointer is still holding.
+## The scale a pulse returns the panel to. Always one now: hover no longer scales
+## the panel, so a pulse has no hovered base to preserve and cannot cancel one.
 func _pulse_base_scale() -> float:
-	if _mode != "docked" and hover_feedback and _panel_hovered:
-		return HOVER_SCALE
 	return 1.0
 
 
@@ -1856,9 +1877,18 @@ func _dock_back() -> void:
 
 # -- dragging and clicking --------------------------------------------------
 
+## Whether the left button is currently held on this capsule.
+##
+## Without it, `drag_to` compared every mouse-move against `_press_at`, which
+## starts at (0,0) — so any pointer move anywhere near the capsule was "10 px
+## from the origin" and turned into a drag. On screen that looked like the island
+## running away from the pointer: crossing it moved it by the full distance the
+## cursor travelled. A drag can only start from a press.
+var _pressed := false
 ## Starts a press. A press that never travels `DRAG_THRESHOLD` is a click.
 func begin_drag(cursor: Vector2i) -> void:
 	_dragging = false
+	_pressed = true
 	_press_at = cursor
 	_drag_origin = position
 	_drag_offset = cursor - position
@@ -1867,6 +1897,9 @@ func begin_drag(cursor: Vector2i) -> void:
 func drag_to(cursor: Vector2i) -> void:
 	if _dragging:
 		position = cursor - _drag_offset
+		return
+	# No press, no drag: this is the pointer passing over the capsule.
+	if not _pressed:
 		return
 	if (cursor - _press_at).length() >= DRAG_THRESHOLD:
 		_dragging = true
@@ -1886,6 +1919,7 @@ func drag_to(cursor: Vector2i) -> void:
 func end_drag(work := Rect2i()) -> bool:
 	var was_dragging := _dragging
 	_dragging = false
+	_pressed = false
 	if work.size.x > 0 and work.size.y > 0:
 		work_area = work
 		if was_dragging:
@@ -2017,10 +2051,11 @@ func apply_settings(group: Dictionary) -> void:
 	if IslandTheme.ACCENTS.has(next_accent):
 		accent = next_accent
 	opacity = IslandTheme.clamp_opacity(float(group.get("opacity", 1.0)))
-	# Turning hover feedback off has to undo a scale that is already applied,
-	# otherwise the capsule stays enlarged until the pointer passes over it again.
+	# Turning hover feedback off has to undo a lit slab that is already applied,
+	# otherwise the capsule stays brightened until the pointer passes over it
+	# again. Hover no longer scales the panel, so the panel's scale is left alone.
 	if not hover_feedback and _built:
-		_scale_to(1.0)
+		_hover_light(false)
 	var saved_dock := String(group.get("dock_edge", "none"))
 	if DOCK_EDGES.has(saved_dock):
 		dock_edge = saved_dock
@@ -2028,7 +2063,12 @@ func apply_settings(group: Dictionary) -> void:
 	if next is Array:
 		metric_ids = _configured_from(next)
 	else:
-		metric_ids = ["cpu", "mem", "network", "gpu"]
+		# The same fallback as `metric_ids`' own initial value: a document with no
+		# metrics key shows the one segment that is still sampled. It used to list
+		# cpu/mem/gpu, which `_configured_from` would then filter out — correct in
+		# effect but inconsistent with the field's declared default, and the sort
+		# of drift that turns into a bug when someone reads one and copies it.
+		metric_ids = ["network"]
 	_last_clock_key = ""
 	if _built:
 		# Switching edge docking off has to release a capsule that is already

@@ -1,7 +1,7 @@
 extends SceneTree
-## Island capsule contracts: window flags, segment composition, five-state
-## rendering, width discipline, the shrink pipeline, dock geometry, clicks and
-## placement persistence.
+## Island capsule contracts: window flags, segment composition, the five
+## segment states, width discipline, the shrink pipeline, dock geometry, clicks
+## and placement persistence.
 ##
 ## Headless has no pointer and no real work area, so dragging, docking and
 ## placement are driven through the same public methods the mouse handler calls,
@@ -47,7 +47,7 @@ func _run() -> void:
 	_test_pricing_tier()
 	_test_pricing_text()
 	await _test_segment_composition()
-	await _test_five_states()
+	await _test_segment_states()
 	await _test_width_discipline()
 	await _test_window_fits_its_content()
 	_test_shrink_pipeline()
@@ -194,25 +194,23 @@ func _test_segment_composition() -> void:
 	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
-	check(island.metric_ids.size() == 4, "four metrics are on by default")
-	check(island.metric_visible("cpu") and island.metric_visible("mem"),
-		"cpu and memory are visible by default")
+	check(island.metric_ids.size() == 1, "one metric is on by default")
+	check(island.metric_visible("network"), "network is visible by default")
+	check(not island.metric_visible("fps"), "fps stays off until the user ticks it")
 	check(island.show_info, "the primary segment is visible by default")
 
 	# A configured order is the display order.
-	island.set_metrics(["cpu", "gpu"])
-	check(island.metric_visible("cpu") and island.metric_visible("gpu"),
+	island.set_metrics(["network", "fps"])
+	check(island.metric_visible("network") and island.metric_visible("fps"),
 		"set_metrics applies the new list")
-	check(not island.metric_visible("mem"), "a metric left out is off")
 
 	var changes: Array = []
 	island.metrics_changed.connect(func(value: Array): changes.append(value))
-	island.set_metric_visible("mem", true)
+	island.set_metric_visible("fps", false)
 	check(changes.size() == 1, "a metric switch is announced once")
-	check(changes[0] == ["cpu", "gpu", "mem"],
+	check(changes[0] == ["network"],
 		"the announcement carries the ordered list, got %s" % [changes])
-	island.set_metric_visible("cpu", false)
-	check(island.metric_visible("gpu") and not island.metric_visible("cpu"),
+	check(island.metric_visible("network") and not island.metric_visible("fps"),
 		"turning one metric off keeps the rest")
 
 	# "time" stays usable through the older segment API.
@@ -220,16 +218,22 @@ func _test_segment_composition() -> void:
 	check(not island.show_info, "the primary segment can be switched off")
 	island.set_segment_visible("time", true)
 	check(island.show_info, "and back on")
-	check(island.segment_visible("gpu"), "segment_visible reads the metric set")
+	check(island.segment_visible("network"), "segment_visible reads the metric set")
+	check(not island.segment_visible("fps"), "segment_visible reads a metric that is off")
 	island.free()
 
 
-func _test_five_states() -> void:
+## The five segment states: ok, sampling, unknown, error, unsupported.
+##
+## The percent/unit-box split has no subject left — `PERCENT_SEGMENTS` is empty
+## now that CPU is gone — so only the surviving metrics drive the states here.
+func _test_segment_states() -> void:
 	var island := Island.new()
 	island.measure_text = fake_measure
 	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
+	island.set_metrics(["network", "fps"])
 
 	# No status at all: every metric renders the placeholder, never a zero.
 	island.apply_status({})
@@ -240,45 +244,35 @@ func _test_five_states() -> void:
 		check(String(segment.get("text", "")) == "--",
 			"an empty status renders -- for %s" % segment.get("id"))
 
-	# A full status: only `ok` carries a number.
+	# A full status: only `ok` carries a reading.
 	var payload := {
 		"sampled_at": 1234.0,
-		"metrics": ["cpu", "mem", "network", "gpu"],
+		"metrics": ["network", "fps"],
 		"segments": {
-			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
-				"label": "CPU", "severity": "", "value": 12.0},
-			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
-				"label": "内存", "severity": "", "value": 61.0},
 			"network": {"id": "network", "state": "ok",
 				"text": "↓   1K ↑ 342K  23ms", "max_text": "↓1023M ↑1023M 999ms",
 				"label": "", "severity": "", "value": [1024, 350000]},
-			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
-				"label": "GPU", "severity": "", "value": 42.0},
 			"fps": {"id": "fps", "state": "unsupported", "text": "--", "max_text": "9999+",
 				"label": "FPS", "severity": "", "value": null},
 		},
 	}
 	island.apply_status(payload)
 	check(island.status.get("sampled_at") == 1234.0, "the last status document is kept")
-	var cpu := _find_segment(island, "cpu")
-	check(String(cpu.get("text", "")) == "12", "CPU renders its number, got %s" % cpu.get("text"))
-	check(String(cpu.get("unit", "")) == "%", "CPU puts the unit in its own box")
 	var net := _find_segment(island, "network")
 	check(String(net.get("text", "")).begins_with("↓"),
 		"network renders its slot string, got %s" % net.get("text"))
 
-	# An `unsupported` segment takes no space at all.
-	island.apply_status({"segments": {"fps": {"id": "fps", "state": "unsupported",
-		"text": "--", "max_text": "9999+"}}})
+	# An `unsupported` segment takes no space at all — even one the user ticked.
 	for segment in island.compose_segments():
 		check(String(segment.get("id", "")) != "fps",
 			"an unsupported segment is not composed at all")
 
 	# Every non-ok state renders the same placeholder.
 	for state in ["sampling", "unknown", "error"]:
-		island.apply_status({"segments": {"cpu": {"id": "cpu", "state": state,
-			"text": "61%", "max_text": "888", "label": "CPU"}}})
-		var entry := _find_segment(island, "cpu")
+		island.apply_status({"segments": {"network": {"id": "network", "state": state,
+			"text": "↓   1K ↑ 342K  23ms", "max_text": "↓1023M ↑1023M 999ms",
+			"label": ""}}})
+		var entry := _find_segment(island, "network")
 		check(String(entry.get("text", "")) == "--",
 			"state %s renders --, not its text" % state)
 		check(not String(entry.get("text", "")).contains("0"),
@@ -304,14 +298,17 @@ func _test_width_discipline() -> void:
 	await process_frame
 
 	# A reading growing inside its declared sample must not resize the capsule.
+	# fps is configured but has no reading yet, so it renders the placeholder —
+	# the same declared box in both samples.
+	island.set_metrics(["network", "fps"])
 	island.apply_status({"segments": {
-		"cpu": {"id": "cpu", "state": "ok", "text": "9%", "max_text": "888", "label": "CPU"},
-		"mem": {"id": "mem", "state": "ok", "text": "9%", "max_text": "888", "label": "内存"},
+		"network": {"id": "network", "state": "ok", "text": "↓1K ↑342K 23ms",
+			"max_text": "↓1023M ↑1023M 999ms", "label": ""},
 	}})
 	var narrow := island.size.x
 	island.apply_status({"segments": {
-		"cpu": {"id": "cpu", "state": "ok", "text": "100%", "max_text": "888", "label": "CPU"},
-		"mem": {"id": "mem", "state": "ok", "text": "100%", "max_text": "888", "label": "内存"},
+		"network": {"id": "network", "state": "ok", "text": "↓1023M ↑1023M 999ms",
+			"max_text": "↓1023M ↑1023M 999ms", "label": ""},
 	}})
 	check(island.size.x == narrow,
 		"a reading inside its sample does not resize the capsule (%d -> %d)"
@@ -339,16 +336,18 @@ func _test_window_fits_its_content() -> void:
 	root.add_child(island)
 	await process_frame
 	island.open(Rect2i(0, 0, 2560, 1440))
-	# The four metrics the real capsule was showing when the tail was clipped.
+	# The metrics the real capsule can show now: the network reading at its
+	# declared worst case, and fps as the service actually ships it — configured,
+	# unsupported, dropped from the row.
+	island.set_metrics(["network", "fps"])
 	island.apply_status({
 		"sampled_at": Time.get_unix_time_from_system(),
-		"metrics": ["cpu", "mem", "network", "gpu"],
+		"metrics": ["network", "fps"],
 		"segments": {
-			"cpu": {"state": "ok", "text": "2", "max_text": "888"},
-			"mem": {"state": "ok", "text": "68", "max_text": "888"},
-			"network": {"state": "ok", "text": "↓6K ↑1K --",
+			"network": {"state": "ok", "text": "↓1023M ↑1023M 999ms",
 				"max_text": "↓1023M ↑1023M 999ms", "latency": 0},
-			"gpu": {"state": "ok", "text": "41", "max_text": "100"},
+			"fps": {"state": "unsupported", "text": "--", "max_text": "9999+",
+				"reason": "隐私红线不允许读取前台程序身份"},
 		},
 	})
 	await process_frame
@@ -373,9 +372,9 @@ func _test_window_fits_its_content() -> void:
 
 
 func _test_shrink_pipeline() -> void:
-	# The primary segment plus three metrics, measured with the fake font.
+	# The primary segment plus the two metrics, measured with the fake font.
 	var metrics: Array = []
-	for id in ["cpu", "mem", "network"]:
+	for id in ["network", "fps"]:
 		metrics.append({"id": id, "kind": "metric", "label": Island.LABELS[id],
 			"text": "--", "max_text": Island.MAX_TEXT[id], "unit": "",
 			"state": "ok", "severity": "", "elide_px": 0})
@@ -385,16 +384,16 @@ func _test_shrink_pipeline() -> void:
 
 	var wide := Island.plan_row(segments, 2000, fake_measure)
 	check(wide["folded"].is_empty(), "a wide screen folds nothing")
-	check(wide["visible"].size() == 4, "a wide screen keeps every segment")
+	check(wide["visible"].size() == 3, "a wide screen keeps every segment")
 	check(wide["width"] <= 2000, "the plan records its own width")
 
 	var unknown := Island.plan_row(segments, 0, fake_measure)
 	check(unknown["folded"].is_empty(), "an unknown screen width folds nothing")
 
-	# A narrow screen folds from the tail: network first, then mem.
+	# A narrow screen folds from the tail: fps first, then network.
 	var narrow := Island.plan_row(segments, 200, fake_measure)
 	check(not narrow["folded"].is_empty(), "a narrow screen folds something")
-	check(narrow["folded"][0] == "network",
+	check(narrow["folded"][0] == "fps",
 		"the tail folds first, got %s" % [narrow["folded"]])
 	check(narrow["visible"].has("primary"), "the primary segment is never folded")
 	var tighter := Island.plan_row(segments, 120, fake_measure)
@@ -414,9 +413,10 @@ func _test_shrink_pipeline() -> void:
 
 	# Severity: error folded segments contribute the critical level.
 	var alerted: Array = [
-		{"id": "cpu", "kind": "metric", "label": "CPU", "text": "--", "max_text": "888",
+		{"id": "network", "kind": "metric", "label": "", "text": "--",
+			"max_text": "↓1023M ↑1023M 999ms",
 			"unit": "", "state": "ok", "severity": "crit", "elide_px": 0},
-		{"id": "mem", "kind": "metric", "label": "内存", "text": "--", "max_text": "888",
+		{"id": "fps", "kind": "metric", "label": "FPS", "text": "--", "max_text": "9999+",
 			"unit": "", "state": "ok", "severity": "", "elide_px": 0},
 	]
 	check(Island.highest_severity(alerted) == "crit", "crit outranks everything")
@@ -625,12 +625,12 @@ func _test_docked_strip_survives_samples() -> void:
 		"entering a dock makes a strip, got height %d" % docked_size.y)
 
 	# Two samples in a row: neither may resize the strip.
-	island.apply_status({"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "12%",
-		"max_text": "888", "label": "CPU"}}})
+	island.apply_status({"segments": {"network": {"id": "network", "state": "ok",
+		"text": "↓1K ↑342K 23ms", "max_text": "↓1023M ↑1023M 999ms", "label": ""}}})
 	check(island.size == docked_size,
 		"a sample does not resize the docked strip (%s -> %s)" % [docked_size, island.size])
-	island.apply_status({"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "99%",
-		"max_text": "888", "label": "CPU"}}})
+	island.apply_status({"segments": {"network": {"id": "network", "state": "ok",
+		"text": "↓1023M ↑1023M 999ms", "max_text": "↓1023M ↑1023M 999ms", "label": ""}}})
 	check(island.size == docked_size, "a second sample keeps the strip's size")
 	check(island.is_docked(), "the capsule is still docked after samples")
 
@@ -738,7 +738,7 @@ func _test_strip_art() -> void:
 		"a hovered strip's line is at full strength, got %f" % island._strip_line.color.a)
 
 	# The fold count follows `_folded_ids`: two folded metrics, two hairlines.
-	island._folded_ids = ["cpu", "mem"]
+	island._folded_ids = ["network", "fps"]
 	island._strip_hover = false
 	island._update_strip_art()
 	check(island._strip_ticks.size() == 2,
@@ -858,12 +858,12 @@ func _test_structure_fade() -> void:
 	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
 	root.add_child(island)
 	await process_frame
-	island.apply_status(_status_for("12"))
+	island.apply_status(_status_for("↓1K ↑342K 23ms"))
 
 	# Settle after the first build, then let one value-only sample through.
 	await create_timer(0.2).timeout
 	var fades := island._fade_count
-	island.apply_status(_status_for("61"))
+	island.apply_status(_status_for("↓2K ↑342K 23ms"))
 	check(island._fade_count == fades,
 		"a value-only sample does not start a fade (%d -> %d)"
 		% [fades, island._fade_count])
@@ -871,8 +871,8 @@ func _test_structure_fade() -> void:
 		"a value-only sample keeps the row opaque, got %f" % island.row.modulate.a)
 
 	# A segment added is a structure change: the new row starts transparent and
-	# reaches full opacity.
-	island.set_metrics(["cpu", "gpu"])
+	# reaches full opacity. Ticking fps is how a user adds one now.
+	island.set_metrics(["network", "fps"])
 	check(island._fade_count == fades + 1,
 		"adding a segment starts one fade, got %d" % island._fade_count)
 	check(island.row.modulate.a == 0.0,
@@ -884,11 +884,11 @@ func _test_structure_fade() -> void:
 		"the fade ends at full opacity, got %f" % island.row.modulate.a)
 
 	# A fold-level change (same segment set, different split) also fades: the
-	# capsule is much narrower here, so two metrics move into the chip.
+	# capsule is much narrower here, so the metrics move into the chip.
 	fades = island._fade_count
 	var wide := island.work_area
 	island.work_area = Rect2i(0, 0, 260, 1040)
-	island.apply_status(_status_for("61"))
+	island.apply_status(_status_for("↓3K ↑342K 23ms"))
 	check(island._fade_count == fades + 1,
 		"a fold-level change starts a fade, got %d -> %d" % [fades, island._fade_count])
 	check(not island.folded_ids().is_empty(),
@@ -898,7 +898,7 @@ func _test_structure_fade() -> void:
 	# Removing a segment is a structure change in the other direction, and it fades
 	# exactly the same way: the "both add and remove" half of the contract.
 	fades = island._fade_count
-	island.set_metrics(["cpu"])
+	island.set_metrics(["network"])
 	check(island._fade_count == fades + 1,
 		"removing a segment starts a fade, got %d -> %d" % [fades, island._fade_count])
 	await create_timer(0.2).timeout
@@ -906,13 +906,12 @@ func _test_structure_fade() -> void:
 	island.free()
 
 
-## A status document with a different CPU reading and the same segment set.
-func _status_for(cpu_text: String) -> Dictionary:
+## A status document with a different network reading and the same segment set.
+func _status_for(net_text: String) -> Dictionary:
 	return {"segments": {
-		"cpu": {"id": "cpu", "state": "ok", "text": cpu_text + "%", "max_text": "888",
-			"label": "CPU", "severity": "", "value": float(cpu_text)},
-		"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
-			"label": "内存", "severity": "", "value": 61.0},
+		"network": {"id": "network", "state": "ok", "text": net_text,
+			"max_text": "↓1023M ↑1023M 999ms",
+			"label": "", "severity": "", "value": [1024, 350000]},
 	}}
 
 
@@ -1024,6 +1023,17 @@ func _test_drag_threshold_and_click() -> void:
 		"a drag announces itself once so the card can close, got %d" % drags.size())
 	check(island.end_drag(work), "a drag is reported as a drag")
 	check(clicks.size() == 1, "a drag does not also count as a click")
+
+	# A pointer that merely crosses the capsule must not move it. `_press_at`
+	# starts at (0,0), so before the press flag existed every mouse-move compared
+	# against the screen origin, cleared the threshold instantly and turned into a
+	# drag — on screen the island ran away from the cursor that had just arrived.
+	var before_cross := island.position
+	island.drag_to(island.position + Vector2i(40, 30))
+	check(not island.is_dragging(), "a move with no press held is not a drag")
+	check(island.position == before_cross,
+		"crossing the capsule without pressing leaves it where it was, got %s"
+			% [island.position])
 
 	# The window follows the pointer offset once the drag begins.
 	island.begin_drag(island.position + Vector2i(20, 20))
@@ -1143,7 +1153,7 @@ func _test_settings_group() -> void:
 	island.apply_settings({
 		"show_info": true, "show_status": false, "info_mode": "custom",
 		"custom_text": "专注中", "click_action": "toggle_pet", "hidden_chat": false,
-		"edge_dock": false, "dock_edge": "bottom", "metrics": ["gpu", "network"],
+		"edge_dock": false, "dock_edge": "bottom", "metrics": ["network"],
 	})
 	check(island.info_mode == "custom", "the info mode is applied")
 	check(island.custom_text == "专注中", "the custom text is applied")
@@ -1151,9 +1161,8 @@ func _test_settings_group() -> void:
 	check(island.click_action == "toggle_pet", "the click action is applied")
 	check(not island.edge_dock, "edge docking can be switched off")
 	check(String(island.dock_edge) == "bottom", "the dock edge is applied")
-	check(island.metric_visible("gpu") and island.metric_visible("network"),
-		"the configured metrics are applied")
-	check(not island.metric_visible("cpu"), "a metric left out of the list is off")
+	check(island.metric_visible("network"), "the configured metrics are applied")
+	check(not island.metric_visible("fps"), "a metric left out of the list is off")
 	var primary: Dictionary = _find_segment(island, "primary")
 	check(String(primary.get("text", "")) == "专注中",
 		"the custom primary renders the configured text, got %s" % primary.get("text"))
@@ -1186,10 +1195,12 @@ func _test_settings_group() -> void:
 	check(island._last_clock_key == "10:01",
 		"a new minute changes the key in clock mode")
 
-	# A group missing keys falls back to defaults instead of crashing.
+	# A group missing keys falls back to defaults instead of crashing. The
+	# effective metric set is what the capsule can show: network on, fps off.
 	island.apply_settings({})
 	check(island.info_mode == "time", "a missing info mode falls back to the clock")
-	check(island.metric_ids.size() == 4, "a missing metric list falls back to the default")
+	check(island.metric_visible("network") and not island.metric_visible("fps"),
+		"a missing metric list falls back to the default")
 	check(String(island.dock_edge) == "none", "a missing dock edge falls back to none")
 	island.free()
 

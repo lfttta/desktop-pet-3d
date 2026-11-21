@@ -103,11 +103,12 @@ func _test_dot_shapes() -> void:
 		"waiting is a hollow ring")
 	check(Dot.shape_for(Dot.STATE_HIDDEN) == Dot.DOT_HOLLOW,
 		"a hidden pet is a hollow ring")
-	check(Dot.shape_for(Dot.STATE_WORKING) == Dot.DOT_SOLID, "working is solid")
 	check(Dot.shape_for(Dot.STATE_DONE) == Dot.DOT_SOLID, "done is solid")
 	check(Dot.shape_for(Dot.STATE_IDLE) == Dot.DOT_SOLID, "idle is solid")
 	# Shape is the second channel, so every state must resolve to a known shape.
-	for state in [Dot.STATE_IDLE, Dot.STATE_WORKING, Dot.STATE_DONE,
+	# There is no working state any more: it was derived from the CPU percentage,
+	# and that segment is gone.
+	for state in [Dot.STATE_IDLE, Dot.STATE_DONE,
 			Dot.STATE_WAITING, Dot.STATE_ERROR, Dot.STATE_HIDDEN]:
 		var shape := Dot.shape_for(state)
 		check(shape == Dot.DOT_SOLID or shape == Dot.DOT_HOLLOW or shape == Dot.DOT_GLYPH,
@@ -116,36 +117,30 @@ func _test_dot_shapes() -> void:
 
 func _test_dot_resolution() -> void:
 	# An unreadable machine is the one thing worth interrupting for.
-	check(Dot.resolve("error", null, true, -1) == Dot.STATE_ERROR,
+	check(Dot.resolve("error", true, -1) == Dot.STATE_ERROR,
 		"a failed reading wins over everything")
-	# A busy machine is working, and that outranks "just finished".
-	check(Dot.resolve("ok", 95, true, 100) == Dot.STATE_WORKING,
-		"a busy reading is working")
-	check(Dot.resolve("ok", Dot.WORKING_PERCENT, true, -1) == Dot.STATE_WORKING,
-		"the working threshold is inclusive")
-	check(Dot.resolve("ok", 79.9, true, -1) == Dot.STATE_IDLE,
-		"just below the threshold is idle")
+	check(Dot.resolve("error", false, 100) == Dot.STATE_ERROR,
+		"an error outranks even the hidden pet")
 	# The done transient lasts a few seconds, then decays to idle.
-	check(Dot.resolve("ok", 10, true, 1000) == Dot.STATE_DONE,
+	check(Dot.resolve("ok", true, 1000) == Dot.STATE_DONE,
 		"a fresh sample is done")
-	check(Dot.resolve("ok", 10, true, Dot.DONE_MS - 1) == Dot.STATE_DONE,
+	check(Dot.resolve("ok", true, Dot.DONE_MS - 1) == Dot.STATE_DONE,
 		"done lasts until the deadline")
-	check(Dot.resolve("ok", 10, true, Dot.DONE_MS) == Dot.STATE_IDLE,
+	check(Dot.resolve("ok", true, Dot.DONE_MS) == Dot.STATE_IDLE,
 		"done decays to idle at the deadline")
 	# A hidden pet is a hollow ring, and it outranks the done transient: a green
 	# dot must not cover the only signal saying the pet is gone.
-	check(Dot.resolve("ok", 10, false, 1000) == Dot.STATE_HIDDEN,
+	check(Dot.resolve("ok", false, 1000) == Dot.STATE_HIDDEN,
 		"hidden outranks done")
 	# No reading at all is not a failure.
-	check(Dot.resolve("sampling", null, true, -1) == Dot.STATE_IDLE,
+	check(Dot.resolve("sampling", true, -1) == Dot.STATE_IDLE,
 		"a pending reading is idle, not an error")
-	check(Dot.resolve("sampling", null, false, -1) == Dot.STATE_HIDDEN,
+	check(Dot.resolve("sampling", false, -1) == Dot.STATE_HIDDEN,
 		"a pending reading on a hidden pet is hidden")
-	# A non-numeric value must not be read as "busy".
-	check(Dot.resolve("ok", "12", true, -1) == Dot.STATE_IDLE,
-		"a string value is not a percentage")
-	check(Dot.resolve("ok", null, true, -1) == Dot.STATE_IDLE,
-		"a missing value is idle")
+	check(Dot.resolve("unknown", true, -1) == Dot.STATE_IDLE,
+		"an unknown reading is idle, not an error")
+	check(Dot.resolve("unknown", false, -1) == Dot.STATE_HIDDEN,
+		"an unknown reading on a hidden pet is hidden")
 
 
 func _test_dot_colours() -> void:
@@ -155,8 +150,6 @@ func _test_dot_colours() -> void:
 	var error := Palette.DOT_ERROR
 	check(Dot.color_for(Dot.STATE_ERROR, secondary, accent, done, error) == error,
 		"error is the error swatch")
-	check(Dot.color_for(Dot.STATE_WORKING, secondary, accent, done, error) == accent,
-		"working is the accent")
 	check(Dot.color_for(Dot.STATE_WAITING, secondary, accent, done, error) == accent,
 		"waiting shares the accent, distinguished by its hollow shape")
 	check(Dot.color_for(Dot.STATE_DONE, secondary, accent, done, error) == done,

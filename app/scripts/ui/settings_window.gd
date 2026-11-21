@@ -289,7 +289,7 @@ const ISLAND_DEFAULTS := {
 	"click_action": "expand",
 	"hidden_chat": true,
 	"edge_dock": true,
-	"hover_feedback": true,
+	"hover_feedback": false,
 	"card_enabled": true,
 	"style": "dark",
 	"accent": "blue",
@@ -339,15 +339,16 @@ const ISLAND_CLICK_ACTIONS := {
 # The metric ids service/settings.py accepts, in the page's fixed checkbox
 # order. The stored `metrics` list is a separate thing: its order is the
 # display order, so the checkboxes only decide membership.
-const ISLAND_METRIC_IDS := ["network", "cpu", "mem", "gpu", "fps"]
+#
+# CPU, GPU and memory are gone from the service as well as the page: the capsule
+# reports the clock, network throughput, the balance and a status dot, and a
+# checkbox with no sampling behind it would be a switch that does nothing.
+const ISLAND_METRIC_IDS := ["network", "fps"]
 const ISLAND_METRIC_LABELS := {
 	"network": "网络",
-	"cpu": "CPU",
-	"mem": "内存",
-	"gpu": "GPU",
 	"fps": "游戏帧率（暂不可用）",
 }
-const ISLAND_DEFAULT_METRICS := ["cpu", "mem", "network", "gpu"]
+const ISLAND_DEFAULT_METRICS := ["network"]
 const ISLAND_CUSTOM_TEXT_MAX := 40
 ## The privacy red line forbids reading the foreground program identity, which
 ## is what a frame-rate segment would need. The checkbox stays clickable; it
@@ -985,9 +986,12 @@ func _build_island_section(page: VBoxContainer) -> void:
 	island_edge_dock.text = "拖到屏幕边缘收成细条"
 	_row(page, "边缘停靠", island_edge_dock)
 	island_hover_feedback = CheckButton.new()
-	island_hover_feedback.text = "鼠标悬停时略微放大"
+	# Not "放大了": hovering no longer changes the capsule's size, only how bright
+	# its slab is. Saying it grows would describe the behaviour that made the
+	# island look like it was fleeing the pointer.
+	island_hover_feedback.text = "鼠标悬停时略亮一点（不改变大小）"
 	island_hover_feedback.toggled.connect(func(_on: bool): _refresh_island_controls())
-	_row(page, "悬停放大", island_hover_feedback)
+	_row(page, "悬停反馈", island_hover_feedback)
 	island_card_enabled = CheckButton.new()
 	island_card_enabled.text = "单击时展开详情卡片"
 	island_card_enabled.toggled.connect(func(_on: bool): _refresh_island_controls())

@@ -107,13 +107,13 @@ func _test_width_rules() -> void:
 	card.capsule_width = 120
 
 	var rows := [
-		{"id": "cpu", "name": "CPU", "value": "12%", "value_sample": "888",
-			"detail": "百分比 · 本机采样 · 3 秒前",
-			"detail_sample": "百分比 · 本机采样 · 00 秒前"},
 		{"id": "network", "name": "网络", "value": "↓   1K ↑ 342K  23ms",
 			"value_sample": "↓1023M ↑1023M 999ms",
 			"detail": "速率 KB/s · 本机采样 · 5 秒前",
 			"detail_sample": "速率 KB/s · 本机采样 · 00 秒前"},
+		{"id": "fps", "name": "FPS", "value": "60", "value_sample": "9999+",
+			"detail": "帧每秒 · 本机采样 · 3 秒前",
+			"detail_sample": "帧每秒 · 本机采样 · 00 秒前"},
 	]
 	var width: int = card.card_width(rows)
 	check(width >= Card.CARD_WIDTH, "a card with rows is at least 340 wide")
@@ -122,7 +122,7 @@ func _test_width_rules() -> void:
 
 	# A reading changing inside its sample cannot resize the card.
 	var changed := rows.duplicate(true)
-	changed[0]["value"] = "9%"
+	changed[0]["value"] = "↓6K ↑1K --"
 	check(card.card_width(changed) == width,
 		"a reading change does not resize the card")
 
@@ -143,21 +143,18 @@ func _test_width_rules() -> void:
 func _test_regions() -> void:
 	var card := _make_card()
 	await process_frame
+	# The card's renderer is generic: any id in `status.metrics` gets a row, so
+	# the fold-mark pair below uses a synthetic healthy fps reading. The reason
+	# row is exercised further down with the state the service really ships.
 	card.status = {
 		"sampled_at": 0.0,
-		"metrics": ["cpu", "mem", "network", "gpu", "fps"],
+		"metrics": ["network", "fps"],
 		"segments": {
-			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
-				"label": "CPU", "reason": "", "sampled_at": 0.0},
-			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
-				"label": "内存", "reason": "", "sampled_at": 0.0},
 			"network": {"id": "network", "state": "ok", "text": "↓   1K ↑ 342K  23ms",
 				"max_text": "↓1023M ↑1023M 999ms", "label": "", "reason": "",
 				"sampled_at": 0.0},
-			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
-				"label": "GPU", "reason": "", "sampled_at": 0.0},
-			"fps": {"id": "fps", "state": "unsupported", "text": "--", "max_text": "9999+",
-				"label": "FPS", "reason": "隐私红线不允许读取前台程序", "sampled_at": 0.0},
+			"fps": {"id": "fps", "state": "ok", "text": "60", "max_text": "9999+",
+				"label": "FPS", "reason": "", "sampled_at": 0.0},
 		},
 	}
 	card.primary_text = "09:05"
@@ -168,25 +165,20 @@ func _test_regions() -> void:
 	card.refresh()
 	check(card.panel.get_child_count() == 1, "the card builds one column")
 	var rows: Array = card.metric_rows()
-	check(rows.size() == 5, "the card lists every configured metric, got %d" % rows.size())
-	check(String(rows[0].get("name", "")) == "CPU", "the first row names its metric")
-	check(String(rows[2].get("name", "")) == "网络",
+	check(rows.size() == 2, "the card lists every configured metric, got %d" % rows.size())
+	check(String(rows[0].get("name", "")) == "网络", "the first row names its metric")
+	check(String(rows[0].get("name", "")) == "网络",
 		"the network row spells out the name the capsule only shows as arrows")
-	check(String(rows[2].get("detail", "")).contains("速率 KB/s"),
+	check(String(rows[0].get("detail", "")).contains("速率 KB/s"),
 		"the network row states its unit in full")
-	check(String(rows[2].get("detail", "")).contains("本机采样"),
+	check(String(rows[0].get("detail", "")).contains("本机采样"),
 		"the row states where the number came from")
-	# The unsupported segment is the one place its reason appears.
-	check(String(rows[4].get("note", "")).contains("隐私"),
-		"an unsupported segment carries its reason, got %s" % rows[4].get("note"))
-	check(String(rows[4].get("value", "")) == "--",
-		"an unsupported segment shows the placeholder, not a number")
 
 	# The chip on the capsule is a promise that the folded segments are in here.
-	card.folded_ids = ["gpu"]
+	card.folded_ids = ["fps"]
 	rows = card.metric_rows()
-	check(String(rows[3].get("detail", "")).begins_with("已折叠"),
-		"a folded segment is marked as folded, got %s" % rows[3].get("detail"))
+	check(String(rows[1].get("detail", "")).begins_with("已折叠"),
+		"a folded segment is marked as folded, got %s" % rows[1].get("detail"))
 	check(String(rows[0].get("detail", "")).contains("本机采样"),
 		"an unfolded segment keeps its full detail")
 	card.folded_ids = []
@@ -204,27 +196,33 @@ func _test_regions() -> void:
 	card.status = {"segments": {}}
 	card.refresh()
 	check(card.panel.get_child_count() == 1, "an empty status still builds the card")
-	check(card.metric_rows().size() == 4,
-		"with no metric list the card falls back to the default four")
+	check(card.metric_rows().size() == 2,
+		"with no metric list the card falls back to the default two, got %d"
+		% card.metric_rows().size())
 
 	# The declared height has to cover what the tree really needs, or the panel
 	# clips its bottom — and the bottom is the action row.
 	await _assert_height_fits(card)
+
+	# The unsupported segment is the one place its reason appears, and its extra
+	# note line must fit the declared height too.
 	card.status = {
 		"sampled_at": 0.0,
-		"metrics": ["cpu", "mem", "network", "gpu"],
+		"metrics": ["network", "fps"],
 		"segments": {
-			"cpu": {"id": "cpu", "state": "ok", "text": "12%", "max_text": "888",
-				"label": "CPU", "reason": "", "sampled_at": 0.0},
-			"mem": {"id": "mem", "state": "ok", "text": "61%", "max_text": "888",
-				"label": "内存", "reason": "", "sampled_at": 0.0},
 			"network": {"id": "network", "state": "ok", "text": "↓   1K ↑ 342K  23ms",
 				"max_text": "↓1023M ↑1023M 999ms", "label": "", "reason": "",
 				"sampled_at": 0.0},
-			"gpu": {"id": "gpu", "state": "ok", "text": "42%", "max_text": "100",
-				"label": "GPU", "reason": "", "sampled_at": 0.0},
+			"fps": {"id": "fps", "state": "unsupported", "text": "--", "max_text": "9999+",
+				"label": "FPS", "reason": "隐私红线不允许读取前台程序", "sampled_at": 0.0},
 		},
 	}
+	card.refresh()
+	rows = card.metric_rows()
+	check(String(rows[1].get("note", "")).contains("隐私"),
+		"an unsupported segment carries its reason, got %s" % rows[1].get("note"))
+	check(String(rows[1].get("value", "")) == "--",
+		"an unsupported segment shows the placeholder, not a number")
 	card.last_message = "一条较长的最近回复，用来确认消息区占住了它声明的那几行"
 	card.refresh()
 	await _assert_height_fits(card)
@@ -234,8 +232,9 @@ func _test_regions() -> void:
 	#
 	# The card has to be visible for that: `open_at` rebuilds unconditionally on a
 	# first open, which is correct — there is nothing on screen to preserve yet.
-	card.status = {"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "12%",
-		"max_text": "888", "label": "CPU", "reason": "", "sampled_at": 0.0}}}
+	card.status = {"segments": {"network": {"id": "network", "state": "ok",
+		"text": "↓   1K ↑ 342K  23ms", "max_text": "↓1023M ↑1023M 999ms",
+		"label": "", "reason": "", "sampled_at": 0.0}}}
 	card.primary_text = "09:05"
 	card.refresh()
 	card.visible = true
@@ -245,8 +244,9 @@ func _test_regions() -> void:
 		"an unchanged open_at keeps the same node tree (before=%d after=%d)"
 		% [tree_before.get_instance_id(), card.panel.get_child(0).get_instance_id()])
 	# A changed value does rebuild it.
-	card.status = {"segments": {"cpu": {"id": "cpu", "state": "ok", "text": "99%",
-		"max_text": "888", "label": "CPU", "reason": "", "sampled_at": 0.0}}}
+	card.status = {"segments": {"network": {"id": "network", "state": "ok",
+		"text": "↓   2K ↑ 342K  23ms", "max_text": "↓1023M ↑1023M 999ms",
+		"label": "", "reason": "", "sampled_at": 0.0}}}
 	card.open_at(Rect2i(0, 0, 240, 56), Rect2i(0, 0, 1920, 1040))
 	check(card.panel.get_child(0) != tree_before,
 		"a changed reading rebuilds the tree")
@@ -290,16 +290,19 @@ func _test_spacing() -> void:
 		"the gap between lines of one group is 3 px, got %d" % Card.LINE_GAP)
 
 	# A group with more than one row: its rows are one group, not one group each.
+	# The service only ever feeds network and fps now, so the widest real group
+	# is two rows — still enough to tell "one group of rows" from "one group per
+	# row", which is what the height difference below pins.
 	var many := _make_card()
 	await process_frame
-	_seed_metrics(many, 5)
+	_seed_metrics(many, 2)
 	many.visible = true
 	many.refresh()
 	await process_frame
 	await process_frame
-	_assert_group_gaps(many, "a five-row card")
-	_assert_line_gaps(many, "a five-row card")
-	_assert_measured_height(many, "a five-row card")
+	_assert_group_gaps(many, "a two-row card")
+	_assert_line_gaps(many, "a two-row card")
+	_assert_measured_height(many, "a two-row card")
 	var row_height: int = many.panel.get_child(0).get_child(2).get_child(0).size.y
 
 	# A group with exactly one row: the same rhythm around it, and no extra or
@@ -315,12 +318,12 @@ func _test_spacing() -> void:
 	_assert_line_gaps(one, "a one-row card")
 	_assert_measured_height(one, "a one-row card")
 
-	# Four more metric rows must add exactly four line-height-plus-gap steps:
-	# if a row were its own group, the difference would carry section gaps.
+	# One more metric row must add exactly one line-height-plus-gap step: if a
+	# row were its own group, the difference would carry section gaps.
 	var extra: int = many.size.y - one.size.y
-	check(extra == 4 * (row_height + Card.LINE_GAP),
-		"four more rows add %d px (%d+%d each), got %d"
-		% [4 * (row_height + Card.LINE_GAP), row_height, Card.LINE_GAP, extra])
+	check(extra == row_height + Card.LINE_GAP,
+		"one more row adds %d px (%d+%d), got %d"
+		% [row_height + Card.LINE_GAP, row_height, Card.LINE_GAP, extra])
 
 	# The no-metrics placeholder is still a group, so it keeps one section gap
 	# on each side of its divider instead of collapsing them. An empty declared
@@ -347,9 +350,9 @@ func _test_spacing() -> void:
 	empty.free()
 
 
-## Fills the card with `count` healthy metric rows.
+## Fills the card with `count` healthy metric rows, from the ids that still exist.
 func _seed_metrics(card: Object, count: int) -> void:
-	var ids := ["cpu", "mem", "network", "gpu", "fps"]
+	var ids := ["network", "fps"]
 	var chosen: Array = ids.slice(0, count)
 	var segments := {}
 	for id in chosen:

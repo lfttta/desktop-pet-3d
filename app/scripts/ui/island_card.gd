@@ -63,18 +63,16 @@ const ACTION_FONT_SIZE := 12
 ## Human-readable name per metric, for the card's first column. The capsule has
 ## no label for the network segment (its arrows carry the meaning), so the card
 ## is the one place that spells it out.
+##
+## CPU, GPU and memory are gone with their sampler: the card lists what the
+## capsule actually reads, and a row for a segment nothing samples would be a
+## row that always says `--`.
 const NAMES := {
 	"network": "网络",
-	"cpu": "CPU",
-	"mem": "内存",
-	"gpu": "GPU",
 	"fps": "FPS",
 }
 const UNIT_FULL := {
 	"network": "速率 KB/s",
-	"cpu": "百分比",
-	"mem": "百分比",
-	"gpu": "最忙引擎",
 	"fps": "帧每秒",
 }
 const SOURCE_TEXT := "本机采样"
@@ -305,10 +303,13 @@ func _busy() -> bool:
 	var entries: Variant = status.get("segments")
 	if not entries is Dictionary:
 		return false
-	var cpu: Variant = (entries as Dictionary).get("cpu")
-	if not cpu is Dictionary:
+	# The network segment is the one still sampled, so it is what "is there a
+	# reading yet" means now. It used to be the CPU segment, which no longer
+	# exists.
+	var sample: Variant = (entries as Dictionary).get("network")
+	if not sample is Dictionary:
 		return false
-	var state := String((cpu as Dictionary).get("state", ""))
+	var state := String((sample as Dictionary).get("state", ""))
 	return state != "ok" and state != ""
 
 
@@ -330,7 +331,7 @@ func metric_rows() -> Array:
 		for id in order:
 			ids.append(String(id))
 	else:
-		for id in ["cpu", "mem", "network", "gpu"]:
+		for id in ["network", "fps"]:
 			ids.append(id)
 	for id in ids:
 		var entry: Variant = entries.get(id)

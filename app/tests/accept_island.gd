@@ -33,17 +33,15 @@ func _initialize() -> void:
 		quit(3))
 	call_deferred("_run")
 
-func _sample(cpu: String, mem: String, net: String) -> Dictionary:
+func _sample(net: String) -> Dictionary:
 	return {
 		"sampled_at": Time.get_unix_time_from_system(),
-		"metrics": ["cpu", "mem", "network", "gpu", "fps"],
+		"metrics": ["network", "fps"],
 		"segments": {
-			"cpu": {"state": "ok", "text": cpu, "max_text": "888"},
-			"mem": {"state": "ok", "text": mem, "max_text": "888"},
 			"network": {"state": "ok", "text": net,
 				"max_text": "↓1023M ↑1023M 999ms"},
-			"gpu": {"state": "ok", "text": "41", "max_text": "100"},
-			"fps": {"state": "unsupported", "text": "--", "max_text": "9999+"},
+			"fps": {"state": "unsupported", "text": "--", "max_text": "9999+",
+				"reason": "隐私红线不允许读取前台程序身份"},
 		},
 	}
 
@@ -54,7 +52,7 @@ func _run() -> void:
 	root.add_child(island)
 	await process_frame
 	island.open(Rect2i(0, 0, 1920, 1040))
-	island.apply_status(_sample("23", "61", "↓2.1M ↑0.4M 18ms"))
+	island.apply_status(_sample("↓2.1M ↑0.4M 18ms"))
 	await process_frame
 	await process_frame
 	await RenderingServer.frame_post_draw
@@ -95,12 +93,12 @@ func _run() -> void:
 	card.now_ms = func(): return Time.get_ticks_msec()
 	# The card reads its document from `status`, not from a method: `refresh`
 	# rebuilds from the fields the host assigns, which is what main.gd does.
-	card.status = _sample("23", "61", "↓2.1M ↑0.4M 18ms")
+	card.status = _sample("↓2.1M ↑0.4M 18ms")
 	card.primary_text = "09:41"
 	card.tier_text = "空闲 → 09:00"
 	card.status_word = "运行中"
 	card.pet_visible = true
-	card.folded_ids = ["gpu", "fps"]
+	card.folded_ids = ["network"]
 	card.refresh()
 	card.open_at(Rect2i(760, 4, island.size.x, island.size.y), Rect2i(0, 0, 1920, 1040))
 	await process_frame

@@ -98,7 +98,7 @@ func _test_controls_exist() -> void:
 	# A ready, schema v13 service is what unlocks the controls; without it the
 	# fps checkbox would read as disabled for the wrong reason.
 	window.show_status("ready", "后台服务已连接")
-	window.populate(_settings({"metrics": ["cpu", "mem", "network", "gpu"]}))
+	window.populate(_settings({"metrics": ["network"]}))
 	await process_frame
 	check(window.island_enabled != null, "the island section has an enabled switch")
 	check(window.island_show_info != null, "the island section has a show_info switch")
@@ -123,9 +123,9 @@ func _test_controls_exist() -> void:
 		"the second click action is the pet toggle")
 	check(window.island_hidden_chat != null, "the island section has a hidden_chat switch")
 	check(window.island_edge_dock != null, "the island section has an edge_dock switch")
-	check(window.island_metric_checks.size() == 5,
-		"the island section has five metric checkboxes, got %d" % window.island_metric_checks.size())
-	for id in ["network", "cpu", "mem", "gpu", "fps"]:
+	check(window.island_metric_checks.size() == 2,
+		"the island section has two metric checkboxes, got %d" % window.island_metric_checks.size())
+	for id in ["network", "fps"]:
 		check(window.island_metric_checks.has(id), "the metric checkbox for %s exists" % id)
 	# fps is legal but unfed; the checkbox must stay usable and say why.
 	var fps = window.island_metric_checks["fps"]
@@ -166,7 +166,7 @@ func _test_populate_backfills() -> void:
 		"enabled": false, "show_info": false, "show_status": true,
 		"info_mode": "balance_tier", "custom_text": "专注中",
 		"click_action": "toggle_pet", "hidden_chat": false, "edge_dock": false,
-		"dock_edge": "bottom", "metrics": ["gpu", "fps", "network"],
+		"dock_edge": "bottom", "metrics": ["fps", "network"],
 	}))
 	await process_frame
 
@@ -182,16 +182,11 @@ func _test_populate_backfills() -> void:
 		"populate restores island.click_action")
 	check(window.island_custom_text.text == "专注中",
 		"populate restores island.custom_text")
-	check(window.island_metric_checks["gpu"].button_pressed, "populate ticks gpu")
 	check(window.island_metric_checks["fps"].button_pressed, "populate ticks fps")
 	check(window.island_metric_checks["network"].button_pressed, "populate ticks network")
-	check(not window.island_metric_checks["cpu"].button_pressed, "populate leaves cpu off")
-	check(not window.island_metric_checks["mem"].button_pressed,
-		"populate leaves mem off")
 	# The stored order is the display order and must survive the round trip.
 	var order: Array = window._island_metric_order
-	check(order.size() == 3 and order[0] == "gpu" and order[1] == "fps"
-		and order[2] == "network",
+	check(order.size() == 2 and order[0] == "fps" and order[1] == "network",
 		"the stored metric order is kept, got %s" % [order])
 	window.free()
 	parts[0].free()
@@ -233,7 +228,7 @@ func _test_patch_is_partial() -> void:
 		"enabled": true, "show_info": true, "show_status": true,
 		"info_mode": "time", "custom_text": "", "click_action": "expand",
 		"hidden_chat": true, "edge_dock": true, "dock_edge": "left",
-		"metrics": ["cpu", "mem", "network", "gpu"],
+		"metrics": ["network", "fps"],
 	}))
 	await process_frame
 	var patch := _save(window)
@@ -285,8 +280,10 @@ func _test_every_control_maps_to_its_key() -> void:
 	check(_save(window).get("island", {}).get("edge_dock") == false,
 		"the edge_dock switch maps to island.edge_dock")
 
-	window.island_hover_feedback.button_pressed = false
-	check(_save(window).get("island", {}).get("hover_feedback") == false,
+	# Hover feedback now defaults to off (hovering brightens, never scales), so
+	# the toggle that travels is on.
+	window.island_hover_feedback.button_pressed = true
+	check(_save(window).get("island", {}).get("hover_feedback") == true,
 		"the hover feedback switch maps to island.hover_feedback")
 
 	window.island_card_enabled.button_pressed = false
@@ -317,28 +314,31 @@ func _test_metric_toggle_resends_whole_list() -> void:
 	var window = parts[2]
 	await process_frame
 	window.show_status("ready", "后台服务已连接")
-	window.populate(_settings({"metrics": ["cpu", "mem", "network", "gpu"]}))
+	window.populate(_settings({"metrics": ["network", "fps"]}))
 	await process_frame
 
-	# Unticking cpu keeps the remaining order intact and sends the whole list.
-	window.island_metric_checks["cpu"].button_pressed = false
+	# Unticking network keeps the remaining order intact and sends the whole list.
+	window.island_metric_checks["network"].button_pressed = false
 	window._refresh_island_controls()
 	var patch := _save(window)
 	check(patch.island.has("metrics"), "an unticked metric resends the list")
-	check(patch.island.metrics == ["mem", "network", "gpu"],
-		"removing cpu keeps the others in stored order, got %s" % [patch.island.metrics])
+	check(patch.island.metrics == ["fps"],
+		"removing network keeps the others in stored order, got %s" % [patch.island.metrics])
 
-	# Ticking fps appends it: the stored band is untouched, the new id goes last.
+	# A second populate stores only network; ticking fps appends it: the stored
+	# band is untouched, the new id goes last.
+	window.populate(_settings({"metrics": ["network"]}))
+	await process_frame
 	window.island_metric_checks["fps"].button_pressed = true
 	window._refresh_island_controls()
 	var patch2 := _save(window)
-	check(patch2.island.metrics == ["mem", "network", "gpu", "fps"],
+	check(patch2.island.metrics == ["network", "fps"],
 		"a newly ticked metric appends to the stored order, got %s" % [patch2.island.metrics])
-	check(patch2.island.metrics.size() == 4,
+	check(patch2.island.metrics.size() == 2,
 		"the whole list travels, not one id")
 
 	# Turning everything off is legal and sends an empty list.
-	for id in ["mem", "network", "gpu", "fps"]:
+	for id in ["network", "fps"]:
 		window.island_metric_checks[id].button_pressed = false
 	window._refresh_island_controls()
 	var patch3 := _save(window)
@@ -356,11 +356,11 @@ func _test_metric_toggle_back_to_stored_is_a_noop() -> void:
 	var window = parts[2]
 	await process_frame
 	window.show_status("ready", "后台服务已连接")
-	window.populate(_settings({"metrics": ["gpu", "cpu", "mem"]}))
+	window.populate(_settings({"metrics": ["fps", "network"]}))
 	await process_frame
-	window.island_metric_checks["gpu"].button_pressed = false
+	window.island_metric_checks["fps"].button_pressed = false
 	window._refresh_island_controls()
-	window.island_metric_checks["gpu"].button_pressed = true
+	window.island_metric_checks["fps"].button_pressed = true
 	window._refresh_island_controls()
 	var patch := _save(window)
 	check(not patch.has("island"),
@@ -388,11 +388,8 @@ func _test_missing_group_falls_back() -> void:
 	check(window._metadata_value(window.island_click_action, "") == "expand",
 		"a missing group defaults click_action to expand")
 	check(window.island_custom_text.text.is_empty(), "a missing group defaults text empty")
-	check(window.island_metric_checks["cpu"].button_pressed
-		and window.island_metric_checks["mem"].button_pressed
-		and window.island_metric_checks["network"].button_pressed
-		and window.island_metric_checks["gpu"].button_pressed,
-		"a missing group defaults the four metrics on")
+	check(window.island_metric_checks["network"].button_pressed,
+		"a missing group defaults network on")
 	check(not window.island_metric_checks["fps"].button_pressed,
 		"a missing group leaves fps off")
 
@@ -404,13 +401,14 @@ func _test_missing_group_falls_back() -> void:
 	# A damaged group (a wrong type, an unknown mode, a bad metric id) must
 	# still populate instead of crashing the page.
 	window.populate(_settings({"enabled": "yes", "info_mode": "weather",
-		"metrics": ["cpu", "bogus", "cpu"], "custom_text": 42}))
+		"metrics": ["cpu", "bogus", "network"], "custom_text": 42}))
 	await process_frame
 	check(window.island_enabled.button_pressed, "a non-bool enabled falls back to on")
 	check(window._metadata_value(window.island_info_mode, "") == "time",
 		"an unknown info mode falls back to the clock")
-	check(window.island_metric_checks["cpu"].button_pressed, "a known metric survives cleanup")
-	check(not window.island_metric_checks["gpu"].button_pressed,
+	check(window.island_metric_checks["network"].button_pressed,
+		"a known metric survives cleanup")
+	check(not window.island_metric_checks["fps"].button_pressed,
 		"the cleaned list drops unknown ids instead of inventing them")
 	window.free()
 	parts[0].free()

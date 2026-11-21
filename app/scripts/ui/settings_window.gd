@@ -64,16 +64,18 @@ const REASONING_EFFORT_CHOICES := {
 	"high": "高",
 	"max": "最高",
 }
-# Mirrors service/settings.py WEB_SEARCH_ENGINES. The first two need no key.
+# Mirrors service/settings.py WEB_SEARCH_ENGINES. The first four need no key.
 const WEB_SEARCH_ENGINES := {
 	"baidu": "百度（免 Key）",
+	"bing": "Bing（免 Key）",
+	"so360": "360 搜索（免 Key）",
 	"duckduckgo": "DuckDuckGo（免 Key）",
 	"bocha": "博查（需 Key）",
 	"tavily": "Tavily（需 Key）",
 }
 const WEB_SEARCH_DEFAULTS := {
 	"enabled": false,
-	"engine": "baidu",
+	"engine": "bing",
 	"max_results": 5,
 	"fetch_pages": false,
 }

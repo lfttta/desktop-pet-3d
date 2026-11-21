@@ -64,13 +64,17 @@ AI_PROVIDER_DEFAULTS = {
 DEFAULT_PROVIDER_ID = 'default'
 THINKING_MODES = ('auto', 'enabled', 'disabled')
 REASONING_EFFORT_MODES = ('low', 'high', 'max')
-# Keyless engines scrape the public results page; the two back each other up
-# because either one can decide to demand a captcha.
-WEB_SEARCH_ENGINES = ('baidu', 'duckduckgo', 'bocha', 'tavily')
-KEYLESS_SEARCH_ENGINES = ('baidu', 'duckduckgo')
+# Keyless engines scrape the public results page; they are tried in the
+# web_search module's FREE_FALLBACK order because any one of them can demand a
+# captcha or be unreachable. The default is `bing`, not `baidu`: 2026-11 live
+# probes on the dev machine had baidu answer with a wappass captcha every time
+# while cn.bing.com returned clean results (so360 also worked, duckduckgo
+# timed out at the TCP layer).
+WEB_SEARCH_ENGINES = ('baidu', 'bing', 'so360', 'duckduckgo', 'bocha', 'tavily')
+KEYLESS_SEARCH_ENGINES = ('baidu', 'bing', 'so360', 'duckduckgo')
 WEB_SEARCH_DEFAULTS = {
     'enabled': False,
-    'engine': 'baidu',
+    'engine': 'bing',
     'max_results': 5,
     'fetch_pages': False,
 }

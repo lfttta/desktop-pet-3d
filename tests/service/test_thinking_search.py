@@ -205,6 +205,61 @@ def test_baidu_parser_honours_the_limit_and_dedupes():
     assert len(results) == 2
 
 
+BING_PAGE = '''
+<li class="b_algo">
+  <h2><a href="https://example.com/a">Bing &amp; 标题一</a></h2>
+  <div class="b_caption"><p>摘要一 正文</p></div>
+</li>
+<li class="b_algo">
+  <h2><a href="https://example.com/b">标题二</a></h2>
+  <div class="b_caption"><p>摘要二</p></div>
+</li>
+'''
+
+
+def test_bing_parser_extracts_titles_urls_and_snippets():
+    results = web_search.parse_bing_html(BING_PAGE, 5)
+    assert [item.title for item in results] == ['Bing & 标题一', '标题二']
+    assert [item.url for item in results] == ['https://example.com/a',
+                                              'https://example.com/b']
+    assert results[0].snippet == '摘要一 正文'
+
+
+def test_bing_parser_honours_the_limit_and_dedupes():
+    results = web_search.parse_bing_html(BING_PAGE + BING_PAGE, 1)
+    assert len(results) == 1
+
+
+SO360_PAGE = '''
+<li class="res-list">
+  <h3 class="res-title"><a href="https://www.so.com/link?m=abc123" target="_blank">标题一</a></h3>
+  <p class="res-desc">摘要一 内容</p>
+</li>
+<li class="res-list">
+  <h3 class="res-title"><a href="https://www.so.com/link?m=def456" target="_blank">标题&amp;二</a></h3>
+  <p class="res-desc">摘要二</p>
+</li>
+<li class="res-list">
+  <h3 class="res-title"><a href="https://www.so.com/link?m=dead" data-mdurl="https://example.com/real">直链条目</a></h3>
+  <p class="res-desc">摘要三</p>
+</li>
+'''
+
+
+def test_so360_parser_keeps_the_redirect_link_and_titles():
+    """The link?m= URL is returned as-is; data-mdurl wins when present."""
+    results = web_search.parse_so360_html(SO360_PAGE, 5)
+    assert [item.title for item in results] == ['标题一', '标题&二', '直链条目']
+    assert results[0].url == 'https://www.so.com/link?m=abc123'
+    assert results[2].url == 'https://example.com/real'
+    assert results[0].snippet == '摘要一 内容'
+
+
+def test_so360_parser_honours_the_limit_and_dedupes():
+    results = web_search.parse_so360_html(SO360_PAGE + SO360_PAGE, 2)
+    assert len(results) == 2
+
+
 DUCKDUCKGO_PAGE = '''
 <div class="result results_links results_links_deep web-result">
   <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fx">结果一</a>
@@ -245,7 +300,7 @@ def test_no_results_is_reported_not_raised():
     assert '没有找到结果' in web_search.format_results('冷门词', [])
 
 
-def test_keyless_engines_fall_back_to_each_other(monkeypatch):
+def test_keyless_engines_are_tried_in_free_fallback_order(monkeypatch):
     calls = []
 
     def fake_engine(engine, query, limit, settings, timeout):
@@ -256,18 +311,60 @@ def test_keyless_engines_fall_back_to_each_other(monkeypatch):
 
     monkeypatch.setattr(web_search, '_engine_search', fake_engine)
     results = web_search.search('x', {'engine': 'baidu', 'max_results': 3})
-    assert calls == ['baidu', 'duckduckgo']
+    assert calls == ['baidu', 'bing']
     assert len(results) == 1
 
 
-def test_both_keyless_engines_failing_is_reported_honestly(monkeypatch):
+def test_three_keyless_engines_are_tried_in_turn(monkeypatch):
+    """Two failures in a row must not stop the chain before an engine answers."""
+    calls = []
+
+    def fake_engine(engine, query, limit, settings, timeout):
+        calls.append(engine)
+        if engine in ('baidu', 'bing'):
+            raise web_search.WebSearchError('%s 被拦' % engine)
+        return [web_search.SearchResult('a', 'https://a.example')]
+
+    monkeypatch.setattr(web_search, '_engine_search', fake_engine)
+    results = web_search.search('x', {'engine': 'baidu'})
+    assert calls == ['baidu', 'bing', 'so360']
+    assert len(results) == 1
+
+
+def test_every_keyless_failure_is_named_not_just_the_last(monkeypatch):
     def fake_engine(engine, query, limit, settings, timeout):
         raise web_search.WebSearchError('%s 被拦' % engine)
 
     monkeypatch.setattr(web_search, '_engine_search', fake_engine)
     with pytest.raises(web_search.WebSearchError) as caught:
         web_search.search('x', {'engine': 'baidu'})
-    assert '备用引擎也失败' in str(caught.value)
+    text = str(caught.value)
+    for label in ('百度', 'Bing', '360 搜索', 'DuckDuckGo'):
+        assert label in text, 'missing failure reason for %s: %s' % (label, text)
+    # The order of the reasons mirrors the order the engines were tried in.
+    assert text.index('百度') < text.index('Bing')
+    assert text.index('Bing') < text.index('360 搜索')
+    assert text.index('360 搜索') < text.index('DuckDuckGo')
+    # Short reasons all fit under the cap, so nothing is ellipsised.
+    assert '…' not in text
+
+
+def test_the_failure_summary_is_bounded_but_keeps_two_reasons(monkeypatch):
+    """Long reasons must not produce an unbounded message shown to the user."""
+
+    def fake_engine(engine, query, limit, settings, timeout):
+        raise web_search.WebSearchError('细节' * 60)
+
+    monkeypatch.setattr(web_search, '_engine_search', fake_engine)
+    with pytest.raises(web_search.WebSearchError) as caught:
+        web_search.search('x', {'engine': 'baidu'})
+    text = str(caught.value)
+    # The first two reasons survive in full; the rest are dropped with a mark.
+    assert '百度：' in text
+    assert 'Bing：' in text
+    assert '360 搜索' not in text
+    assert text.endswith('…')
+    assert len(text) < 300
 
 
 def test_a_keyed_engine_without_a_key_says_so(monkeypatch):
@@ -284,6 +381,71 @@ def test_empty_query_is_rejected():
 def test_fetch_page_text_refuses_non_http():
     with pytest.raises(web_search.WebSearchError):
         web_search.fetch_page_text('file:///etc/passwd')
+
+
+# --- the page reader must not be a path into the machine ---------------------
+#
+# The URL is chosen by the model from a search result, so a poisoned result can
+# ask this process to read anything it can reach. These pin the refusal at the
+# one place a URL from outside meets a socket.
+
+def test_the_page_reader_refuses_loopback():
+    with pytest.raises(web_search.WebSearchError) as caught:
+        web_search.check_public('http://127.0.0.1:8080/admin')
+    assert '内网' in str(caught.value) or '本机' in str(caught.value)
+
+
+def test_the_page_reader_refuses_link_local_and_metadata():
+    """169.254/16 is where a cloud metadata endpoint lives."""
+    with pytest.raises(web_search.WebSearchError):
+        web_search.check_public('http://169.254.169.254/latest/meta-data/')
+
+
+def test_the_page_reader_refuses_private_ranges():
+    for host in ('http://10.0.0.1/', 'http://192.168.1.1/',
+                 'http://172.16.0.1/', 'http://[::1]/'):
+        with pytest.raises(web_search.WebSearchError):
+            web_search.check_public(host)
+
+
+def test_the_page_reader_refuses_a_name_that_resolves_private(monkeypatch):
+    """A public-looking hostname that DNS answers with a private address.
+
+    Judgment is on the resolved address, not the string: `localhost.evil.com`
+    passes any textual check and still lands on 127.0.0.1.
+    """
+    monkeypatch.setattr(web_search.socket, 'getaddrinfo',
+                        lambda *a, **k: [(2, 1, 6, '', ('127.0.0.1', 80))])
+    with pytest.raises(web_search.WebSearchError):
+        web_search.check_public('http://looks-public.example.com/')
+
+
+def test_the_page_reader_refuses_an_unresolvable_host(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise web_search.socket.gaierror(11001, 'no such host')
+    monkeypatch.setattr(web_search.socket, 'getaddrinfo', boom)
+    with pytest.raises(web_search.WebSearchError):
+        web_search.check_public('http://nope.invalid/')
+
+
+def test_a_public_host_is_accepted(monkeypatch):
+    """The guard must not turn every page read into a refusal."""
+    monkeypatch.setattr(web_search.socket, 'getaddrinfo',
+                        lambda *a, **k: [(2, 1, 6, '', ('93.184.216.34', 443))])
+    web_search.check_public('https://example.com/page')
+
+
+def test_a_redirect_target_goes_through_the_same_check(monkeypatch):
+    """A 302 is the usual way past a host check on the first URL.
+
+    The opener's redirect hook calls `check_public` on the Location target, so
+    this asserts the hook itself refuses a private hop — the first URL being
+    public is not enough.
+    """
+    monkeypatch.setattr(web_search.socket, 'getaddrinfo',
+                        lambda host, port, **k: [(2, 1, 6, '', ('10.0.0.5', port))])
+    with pytest.raises(web_search.WebSearchError):
+        web_search.check_public('http://internal.example.com/private')
 
 
 # --- research planner --------------------------------------------------------

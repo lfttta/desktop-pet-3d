@@ -155,7 +155,7 @@ def test_defaults_include_every_group_up_to_the_current_schema():
                                   MEMORY_ARCHIVE_DEFAULTS,
                                   MEMORY_COMPACTION_DEFAULTS, PERFORMANCE_DEFAULTS,
                                   SCHEMA_VERSION, VISION_DEFAULTS)
-    assert SCHEMA_VERSION == 15
+    assert SCHEMA_VERSION == 16
     assert DEFAULTS['schema_version'] == SCHEMA_VERSION
     assert DEFAULTS['memory']['compaction'] == {
         'enabled': False, 'model_compress': False, 'daily_limit': 20,
@@ -276,6 +276,8 @@ def test_v8_document_migrates_to_v11_and_adds_tone_and_chat_defaults(tmp_path):
     del v8['balance']
     # The v15 features group did not exist yet either.
     del v8['features']
+    # The v16 dialogue group did not exist in v8 either.
+    del v8['dialogue']
     del v8['expression']['tone']
     # A real v8 file predates hotkeys.chat; the migration must backfill it.
     del v8['hotkeys']['chat']

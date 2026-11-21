@@ -4,8 +4,13 @@ The persona card contributes the core paragraph and the safety boundaries; a
 short state summary, an optional earlier-conversation summary, a few memory hits
 and the latest rounds follow. The whole prompt stays within 6000 characters and
 the system block never loses its output rules or boundaries. Memory, summary,
-address, style and tone are optional and are dropped in that order when the
-system block runs out of room.
+address, style, tone and role-play are optional and are dropped in that order
+when the system block runs out of room.
+
+Role-play is the last optional section to go: a scene the user configured is the
+reason they turned the feature on, so it outlives the older summary and the raw
+memory hits. It is still dropped before the state line is shortened or the core
+persona paragraph is trimmed, and never at the expense of the output rules.
 """
 
 import json
@@ -33,6 +38,11 @@ MAX_STATE_ITEMS = 6
 # The address line is one short sentence, not free text; the cap keeps a pasted
 # paragraph in the name field from crowding out the persona.
 MAX_ADDRESS_CHARS = 24
+# Scene and cast are already capped by settings validation; these limits are
+# applied again here because a prompt can also be built from a settings dict
+# that never went through `validate_document` (tests, an in-process caller).
+MAX_SCENE_CHARS = 500
+MAX_CAST_CHARS = 600
 STYLE_KEYS = (
     'casualness', 'warmth', 'directness',
     'playfulness', 'sentence_length', 'emoji_frequency',
@@ -122,6 +132,30 @@ def _measure(messages):
     return sum(len(item['content']) + len(item['role']) + 4 for item in messages)
 
 
+def _roleplay_lines(settings):
+    """Return the ``(scene_line, cast_line)`` for an enabled role-play turn.
+
+    Both are empty unless ``dialogue.roleplay_enabled`` is true *and* a scene is
+    configured. The cast is optional on top of that: a scene alone is a working
+    setup, a cast alone is not, because an unconfigured scene means the feature
+    was switched on but never filled in.
+    """
+    dialogue = settings.get('dialogue') if isinstance(settings, dict) else None
+    if not isinstance(dialogue, dict) or not dialogue.get('roleplay_enabled'):
+        return '', ''
+    scene = dialogue.get('roleplay_scene')
+    if type(scene) is not str:
+        return '', ''
+    scene = scene.strip()[:MAX_SCENE_CHARS]
+    if not scene:
+        return '', ''
+    cast = dialogue.get('roleplay_cast')
+    cast = cast.strip()[:MAX_CAST_CHARS] if type(cast) is str else ''
+    if cast:
+        cast = '角色设定：' + cast
+    return '当前场景：' + scene, cast
+
+
 def _system_message(settings, state, memories, summary=''):
     persona_id = settings.get('persona_id') or DEFAULT_PERSONA_ID
     core = build_prompt(persona_id).strip()
@@ -129,6 +163,7 @@ def _system_message(settings, state, memories, summary=''):
     address_line = _address_line(settings)
     style_line = style_instruction(settings)
     tone_line = tone_instruction(settings)
+    scene_line, cast_line = _roleplay_lines(settings)
     state_line = ('当前状态：' + state.strip()[:240]) if state else ''
     summary_line = ''
     if summary:
@@ -138,7 +173,8 @@ def _system_message(settings, state, memories, summary=''):
     if memories:
         memory_line, injected = _memory_line(memories)
     parts = _fit_system(core, boundaries, style_line, tone_line,
-                        state_line, summary_line, memory_line, address_line)
+                        state_line, summary_line, memory_line, address_line,
+                        scene_line, cast_line)
     if not memory_line or memory_line not in parts:
         injected = []
     return '\n'.join(parts), injected
@@ -200,36 +236,43 @@ def _address_line(settings):
 
 
 def _fit_system(core, boundaries, style_line, tone_line, state_line,
-                summary_line, memory_line, address_line=''):
+                summary_line, memory_line, address_line='', scene_line='',
+                cast_line=''):
     """Drop optional sections before shrinking the core paragraph.
 
     Boundaries and output rules are mandatory and are never shortened. The drop
     order keeps the facts (state) longer than the phrasing hints (style, tone)
-    and the older summary longer than the raw memory hits.
+    and the older summary longer than the raw memory hits. Role-play is the last
+    optional section to give way: the cast goes first, the scene last, so an
+    enabled scene survives memory, summary, address, style and tone.
     """
 
     def assemble(core_text, address_text, style_text, tone_text, state_text,
-                 summary_text, memory_text):
+                 summary_text, memory_text, scene_text='', cast_text=''):
         return '\n'.join(part for part in
-                         (core_text, boundaries, address_text, style_text,
-                          tone_text, state_text, summary_text, memory_text,
-                          OUTPUT_RULES) if part)
+                         (core_text, boundaries, scene_text, cast_text,
+                          address_text, style_text, tone_text, state_text,
+                          summary_text, memory_text, OUTPUT_RULES) if part)
 
-    if len(assemble(core, address_line, style_line, tone_line, state_line,
-                    summary_line, memory_line)) > MAX_SYSTEM_CHARS:
+    def over_budget(scene_text='', cast_text=''):
+        return len(assemble(core, address_line, style_line, tone_line,
+                            state_line, summary_line, memory_line,
+                            scene_text, cast_text)) > MAX_SYSTEM_CHARS
+
+    if over_budget(scene_line, cast_line):
         memory_line = ''
-    if len(assemble(core, address_line, style_line, tone_line, state_line,
-                    summary_line, '')) > MAX_SYSTEM_CHARS:
+    if over_budget(scene_line, cast_line):
         summary_line = ''
-    if len(assemble(core, address_line, style_line, tone_line, state_line,
-                    '', '')) > MAX_SYSTEM_CHARS:
+    if over_budget(scene_line, cast_line):
         address_line = ''
-    if len(assemble(core, '', style_line, tone_line, state_line,
-                    '', '')) > MAX_SYSTEM_CHARS:
+    if over_budget(scene_line, cast_line):
         style_line = ''
-    if len(assemble(core, '', '', tone_line, state_line,
-                    '', '')) > MAX_SYSTEM_CHARS:
+    if over_budget(scene_line, cast_line):
         tone_line = ''
+    if over_budget(scene_line, cast_line):
+        cast_line = ''
+    if over_budget(scene_line, ''):
+        scene_line = ''
     if len(assemble(core, '', '', '', state_line, '', '')) > MAX_SYSTEM_CHARS:
         without_state = len(assemble(core, '', '', '', '', '', ''))
         room = MAX_SYSTEM_CHARS - without_state - (1 if state_line else 0)
@@ -239,8 +282,8 @@ def _fit_system(core, boundaries, style_line, tone_line, state_line,
         room = MAX_SYSTEM_CHARS - without_core - (1 if core else 0)
         core = core[:max(0, room)]
     return [part for part in
-            (core, boundaries, address_line, style_line, tone_line, state_line,
-             summary_line, memory_line, OUTPUT_RULES)
+            (core, boundaries, scene_line, cast_line, address_line, style_line,
+             tone_line, state_line, summary_line, memory_line, OUTPUT_RULES)
             if part]
 
 

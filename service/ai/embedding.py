@@ -78,7 +78,10 @@ class EmbeddingClient:
         self.dimensions = int(embedding.get('dimensions') or 0)
         self.connect_timeout = max(0.001, int(settings.get('connect_timeout_ms', 5000)) / 1000.0)
         self.request_timeout = max(0.001, int(settings.get('request_timeout_ms', 30000)) / 1000.0)
-        self.transport = transport if transport is not None else UrllibTransport()
+        # The embeddings request goes to the same endpoint, so it follows the
+        # same stored certificate policy as the chat request.
+        self.transport = transport if transport is not None else UrllibTransport(
+            verify_ssl=settings.get('verify_ssl', True))
 
     @property
     def endpoint(self):

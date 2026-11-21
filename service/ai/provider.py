@@ -9,7 +9,9 @@ timeouts separate from connection failures.
 from dataclasses import dataclass
 import errno
 import json
+import logging
 import socket
+import ssl
 import urllib.error
 import urllib.request
 
@@ -178,15 +180,53 @@ def _header(response, name):
     return value if isinstance(value, str) else ''
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 class UrllibTransport:
-    """Default transport; separates the connect deadline from the read one."""
+    """Default transport; separates the connect deadline from the read one.
+
+    ``verify_ssl`` is the endpoint's stored certificate policy. The default
+    (True) passes no ``context`` to ``urlopen`` at all, so it uses exactly the
+    same verifying default context this transport always did. Only an explicit
+    False installs an unverified context, and that is logged at warning level:
+    a silent downgrade is worse than a loud one.
+    """
+
+    def __init__(self, verify_ssl=True):
+        # Settings validation has already made this a bool; the coercion here
+        # covers an in-process caller that builds the transport from a raw dict.
+        self.verify_ssl = bool(verify_ssl)
+        self._warned_unverified = False
+
+    def _context(self, url):
+        """The SSL context for one request, or ``None`` for urllib's default."""
+        if self.verify_ssl:
+            return None
+        if not str(url).lower().startswith('https'):
+            # Plain http has no certificate to verify; nothing is weakened.
+            return None
+        if not self._warned_unverified:
+            self._warned_unverified = True
+            _LOGGER.warning('TLS certificate verification is disabled for %s '
+                            '(endpoint verify_ssl=false).', url)
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
 
     def send(self, url, headers, body, connect_timeout, read_timeout):
         request = urllib.request.Request(url, data=body, headers=headers,
                                          method='POST')
+        context = self._context(url)
         try:
-            response = urllib.request.urlopen(
-                request, timeout=max(0.001, float(connect_timeout)))
+            if context is None:
+                response = urllib.request.urlopen(
+                    request, timeout=max(0.001, float(connect_timeout)))
+            else:
+                response = urllib.request.urlopen(
+                    request, timeout=max(0.001, float(connect_timeout)),
+                    context=context)
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read(8192)
@@ -237,7 +277,10 @@ class OpenAICompatibleProvider:
         self.max_tokens = int(settings.get('max_tokens', 800))
         self.connect_timeout = max(0.001, int(settings.get('connect_timeout_ms', 5000)) / 1000.0)
         self.request_timeout = max(0.001, int(settings.get('request_timeout_ms', 30000)) / 1000.0)
-        self.transport = transport or UrllibTransport()
+        # Only the transport this provider builds itself follows the endpoint's
+        # TLS policy; an injected transport (tests, a shared fake) keeps its own.
+        self.transport = transport or UrllibTransport(
+            verify_ssl=settings.get('verify_ssl', True))
         # Kept for `_payload`: thinking is a per-request decision, not a per-call
         # argument, because the vision and web-search paths must be able to
         # force it off without rebuilding the provider.

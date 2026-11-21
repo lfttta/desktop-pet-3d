@@ -5,10 +5,15 @@ is to turn socket-level failures into the three codes the orchestrator branches
 on — ``timeout``, ``connection``, ``http`` — because a timeout is retried and a
 configuration error is not. These tests drive it with a fake urlopen, so the
 mapping is checked without a real socket.
+
+The endpoint's ``verify_ssl`` key is also pinned here: the verifying default must
+reach ``urlopen`` with no ``context`` argument at all (that is the pre-existing
+call shape), and only an explicit false installs an unverified context.
 """
 
 import io
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -361,5 +366,99 @@ def test_an_os_error_escaping_the_transport_is_retryable():
 ])
 def test_the_provider_error_message_is_extracted_defensively(body, expected):
     assert _error_message(body) == expected
+
+
+# -- endpoint TLS policy (verify_ssl) ---------------------------------------
+
+
+def _record_context(monkeypatch):
+    """Install a urlopen fake that records how it was called."""
+    seen = {}
+
+    def fake_urlopen(request, *args, **kwargs):
+        seen['args'] = args
+        seen['kwargs'] = kwargs
+        return _Response(b'{}')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+    return seen
+
+
+def test_verify_ssl_true_calls_urlopen_exactly_as_before(monkeypatch):
+    """The default must not pass a context: that is the pre-v16 call shape."""
+    seen = _record_context(monkeypatch)
+
+    UrllibTransport().send('https://x.test', {}, b'', 3.0, 4.0)
+
+    assert seen['args'] == ()
+    assert seen['kwargs'] == {'timeout': 3.0}
+
+
+def test_the_default_transport_verifies_certificates():
+    assert UrllibTransport().verify_ssl is True
+    assert UrllibTransport()._context('https://x.test') is None
+
+
+def test_verify_ssl_false_installs_an_unverified_context(monkeypatch):
+    seen = _record_context(monkeypatch)
+
+    UrllibTransport(verify_ssl=False).send(
+        'https://x.test', {}, b'', 3.0, 4.0)
+
+    context = seen['kwargs']['context']
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is False
+    assert context.verify_mode == ssl.CERT_NONE
+    assert seen['args'] == ()
+    assert seen['kwargs']['timeout'] == 3.0
+
+
+def test_verify_ssl_false_logs_the_downgrade_once(monkeypatch, caplog):
+    monkeypatch.setattr(urllib.request, 'urlopen',
+                        lambda request, *a, **k: _Response(b'{}'))
+    transport = UrllibTransport(verify_ssl=False)
+
+    with caplog.at_level('WARNING'):
+        transport.send('https://x.test', {}, b'', 1, 1)
+        transport.send('https://x.test', {}, b'', 1, 1)
+
+    warnings = [record for record in caplog.records if record.levelname == 'WARNING']
+    assert len(warnings) == 1, 'the downgrade is logged, but not once per request'
+    assert 'verify_ssl=false' in warnings[0].getMessage()
+    assert 'x.test' in warnings[0].getMessage()
+
+
+def test_verify_ssl_false_over_plain_http_is_not_a_downgrade(monkeypatch, caplog):
+    """Nothing is weakened when there is no certificate, so nothing is logged."""
+    seen = _record_context(monkeypatch)
+
+    with caplog.at_level('WARNING'):
+        UrllibTransport(verify_ssl=False).send('http://x.test', {}, b'', 1, 1)
+
+    assert 'context' not in seen['kwargs']
+    assert not [r for r in caplog.records if r.levelname == 'WARNING']
+
+
+def test_the_provider_forwards_the_endpoint_policy_to_its_own_transport():
+    assert OpenAICompatibleProvider({'verify_ssl': False}).transport.verify_ssl is False
+    assert OpenAICompatibleProvider({}).transport.verify_ssl is True
+    assert OpenAICompatibleProvider(
+        {'verify_ssl': True}).transport.verify_ssl is True
+
+
+def test_an_injected_transport_is_left_alone():
+    """A shared fake transport keeps its own policy; the endpoint key is not
+    applied behind the caller's back."""
+    fake = object()
+
+    assert OpenAICompatibleProvider(
+        {'verify_ssl': False}, transport=fake).transport is fake
+
+
+def test_the_embeddings_client_follows_the_same_endpoint_policy():
+    from service.ai.embedding import EmbeddingClient
+
+    assert EmbeddingClient({}).transport.verify_ssl is True
+    assert EmbeddingClient({'verify_ssl': False}).transport.verify_ssl is False
 
 

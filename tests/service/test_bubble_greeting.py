@@ -36,6 +36,8 @@ def _v6_document():
     del document['balance']
     # The v15 features group did not exist yet either.
     del document['features']
+    # The v16 dialogue group did not exist in v6 either.
+    del document['dialogue']
     document['scale'] = 0.85
     document['user_name'] = '小周'
     document['expression']['style']['warmth'] = 0.3
@@ -51,7 +53,7 @@ def _write(tmp_path, document):
 
 
 def test_v9_defaults_keep_bubble_and_greeting_groups():
-    assert SCHEMA_VERSION == 15
+    assert SCHEMA_VERSION == 16
     assert DEFAULTS['bubble'] == {
         'enabled': True, 'duration_seconds': 4, 'show_replies': True,
     }

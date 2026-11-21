@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -44,6 +44,10 @@ AI_PROVIDER_DEFAULTS = {
     'connect_timeout_ms': 5000,
     'request_timeout_ms': 30000,
     'max_retries': 1,
+    # Endpoint-level TLS policy. Turning it off is an explicit opt-out for a
+    # self-signed local server; `service/ai/provider.py` builds an unverified
+    # context from it and logs every connection it weakens, never silently.
+    'verify_ssl': True,
     'currency': 'USD',
     'input_price_per_million': 0.0,
     'output_price_per_million': 0.0,
@@ -91,6 +95,7 @@ AI_DEFAULTS = {
     'connect_timeout_ms': AI_PROVIDER_DEFAULTS['connect_timeout_ms'],
     'request_timeout_ms': AI_PROVIDER_DEFAULTS['request_timeout_ms'],
     'max_retries': AI_PROVIDER_DEFAULTS['max_retries'],
+    'verify_ssl': AI_PROVIDER_DEFAULTS['verify_ssl'],
     'currency': AI_PROVIDER_DEFAULTS['currency'],
     'input_price_per_million': AI_PROVIDER_DEFAULTS['input_price_per_million'],
     'output_price_per_million': AI_PROVIDER_DEFAULTS['output_price_per_million'],
@@ -310,6 +315,24 @@ BUBBLE_DEFAULTS = {
     'duration_seconds': 4,
     'show_replies': True,
 }
+# Role-play and reply reading. The server only stores these: the scene and the
+# cast are injected into the system prompt, while `reply_voice_enabled` is read
+# by the Godot side, which owns speech synthesis. Nothing here makes the service
+# speak on its own.
+#
+# `reply_voice_enabled` defaults to True because that is the pre-v16 behaviour:
+# before the switch existed the app wired the reply's spoken line straight to the
+# speech player, so every reply that asked to be read was read. The switch is the
+# user's opt-out, not a factory-off default. A stored `False` is honoured as it
+# is — never migrated back on.
+DIALOGUE_DEFAULTS = {
+    'roleplay_enabled': False,
+    'roleplay_scene': '',
+    'roleplay_cast': '',
+    'reply_voice_enabled': True,
+}
+DIALOGUE_SCENE_MAX = 500
+DIALOGUE_CAST_MAX = 600
 GREETING_DEFAULTS = {
     'enabled': True,
     'on_start': True,
@@ -332,6 +355,7 @@ GROUP_DEFAULTS = {
     'behavior': BEHAVIOR_DEFAULTS,
     'performance': PERFORMANCE_DEFAULTS,
     'bubble': BUBBLE_DEFAULTS,
+    'dialogue': DIALOGUE_DEFAULTS,
     'greeting': GREETING_DEFAULTS,
     'hotkeys': HOTKEYS_DEFAULTS,
     'vision': VISION_DEFAULTS,
@@ -586,6 +610,8 @@ def _group(name, value, partial):
             result[key] = _validate_performance(key, item)
         elif name == 'bubble':
             result[key] = _validate_bubble(key, item)
+        elif name == 'dialogue':
+            result[key] = _validate_dialogue(key, item)
         elif name == 'greeting':
             result[key] = _validate_greeting(key, item)
         elif name == 'hotkeys':
@@ -643,6 +669,8 @@ def _validate_ai(key, value, partial):
         return _integer(value, 1, 600000)
     if key == 'max_retries':
         return _integer(value, 0, 10)
+    if key == 'verify_ssl':
+        return _boolean(value)
     if key == 'daily_token_budget':
         return _integer(value, 0, 100000000)
     if key == 'monthly_cost_budget':
@@ -919,6 +947,16 @@ def _validate_bubble(key, value):
     raise ValidationError('unsupported bubble setting')
 
 
+def _validate_dialogue(key, value):
+    if key in ('roleplay_enabled', 'reply_voice_enabled'):
+        return _boolean(value)
+    if key == 'roleplay_scene':
+        return _string(value, DIALOGUE_SCENE_MAX)
+    if key == 'roleplay_cast':
+        return _string(value, DIALOGUE_CAST_MAX)
+    raise ValidationError('unsupported dialogue setting')
+
+
 def _validate_greeting(key, value):
     if key in ('enabled', 'on_start'):
         return _boolean(value)
@@ -1164,7 +1202,9 @@ V5_TOP_LEVEL_KEYS_WITH_VOICE = V5_TOP_LEVEL_KEYS | {'voice'}
 # the vision group and behavior.walk_enabled inside the existing group.
 # v12 changes the *shape* of the existing `ai` group (endpoint list + thinking
 # + web search) without adding a top-level key, so v11's shape is the full set.
-# v13 adds the `island` group as a top-level key.
+# v13 adds the `island` group as a top-level key; v14 adds `balance`; v15 adds
+# `features`; v16 adds `dialogue`. Each version's shape is a literal snapshot
+# one key-set wider than the previous one.
 #
 # These sets are derived from DEFAULTS by subtraction, so adding a group to
 # DEFAULTS would silently rewrite what every older version's file "looks like"
@@ -1190,6 +1230,8 @@ V11_TOP_LEVEL_KEYS = _V11_KEYS
 V13_TOP_LEVEL_KEYS = _V11_KEYS | {'island'}
 #: A v14 file carries island and balance but not the v15 features group.
 V14_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance'}
+#: A v15 file carries features but not the v16 dialogue group.
+V15_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance', 'features'}
 V12_TOP_LEVEL_KEYS = _V11_KEYS
 
 
@@ -1234,7 +1276,8 @@ def _add_missing_groups(document):
     migrated = deepcopy(document)
     migrated['schema_version'] = SCHEMA_VERSION
     for name in ('voice', 'behavior', 'performance', 'bubble', 'greeting',
-                 'hotkeys', 'vision', 'island', 'balance', 'features'):
+                 'hotkeys', 'vision', 'island', 'balance', 'features',
+                 'dialogue'):
         migrated.setdefault(name, deepcopy(GROUP_DEFAULTS[name]))
     expression = migrated.get('expression')
     if type(expression) is dict:
@@ -1393,6 +1436,10 @@ def migrate_document(document):
     if (document.get('schema_version') == 14
             and document.keys() == V14_TOP_LEVEL_KEYS):
         # v15 only adds the features group; `_add_missing_groups` fills it.
+        return _upgrade_v11(document), True
+    if (document.get('schema_version') == 15
+            and document.keys() == V15_TOP_LEVEL_KEYS):
+        # v16 only adds the dialogue group; `_add_missing_groups` fills it.
         return _upgrade_v11(document), True
     return document, False
 

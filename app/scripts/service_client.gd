@@ -334,6 +334,14 @@ func _dispatch(message: Dictionary) -> void:
 				return
 			settings = payload.settings
 			settings_received.emit(settings)
+			# A saved document can switch modules, so the capability table is
+			# re-read here rather than only at the handshake: otherwise a panel
+			# switched off in the settings page would keep offering its controls
+			# until the next restart. `settings.get` may omit it (an older service
+			# sends only the document), and an omitted table leaves the known one.
+			if payload.get("features") is Dictionary:
+				features = payload.features
+				capabilities_received.emit(features, personas)
 		request_finished.emit(id, message.type, payload)
 		return
 

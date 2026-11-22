@@ -1,4 +1,4 @@
-extends "res://scripts/pet_window.gd"
+﻿extends "res://scripts/pet_window.gd"
 
 const AppSettings = preload("res://scripts/app_settings.gd")
 const ServiceClient = preload("res://scripts/service_client.gd")
@@ -169,6 +169,7 @@ func _ready() -> void:
 	_desktop_client = client
 	client.connected.connect(_on_connected)
 	client.settings_received.connect(_on_settings_received)
+	client.capabilities_received.connect(_on_capabilities)
 	client.status_changed.connect(_on_service_status)
 	client.request_finished.connect(_on_request_finished)
 	client.event_received.connect(_on_service_event)
@@ -436,6 +437,17 @@ func _poll_island() -> void:
 		return
 	if client == null or client.state != "ready":
 		return
+	# The 功能 page's island module switch is a different switch from the capsule's
+	# own `island.enabled`, and either one alone can leave the capsule on screen.
+	# While the module is off the service answers `feature_disabled` to every
+	# request, so polling it would be one refused round trip per second and a
+	# capsule stuck on `--`. The capability table is the same answer the dispatch
+	# gate uses, so reading it is what keeps the two switches consistent.
+	if _island_module_off():
+		_island_pending = ""
+		_island_balance_pending = ""
+		island_window.apply_status({})
+		return
 	var now := Time.get_ticks_msec()
 	if _island_pending.is_empty() and now - _island_poll_ms >= 1000:
 		_island_poll_ms = now
@@ -558,6 +570,25 @@ func _refresh_island_card() -> void:
 	island_card.last_message = chat_window.last_reply if chat_window != null else ""
 	island_card.open_at(Rect2i(island_window.position, island_window.size),
 		_utility_work_area())
+
+
+## True when the 功能 page switched the island module off.
+##
+## An absent or unreadable table is not "off": an older service advertises no
+## `features` map, and treating that as off would take a working capsule away
+## from every install that predates the page.
+func _island_module_off() -> bool:
+	if client == null:
+		return false
+	var entry: Variant = client.feature("island")
+	if not entry is Dictionary:
+		return false
+	# A non-boolean `available` is a malformed table, not a switch: coercing it
+	# would turn a string like "yes" into a truthy off/on answer nobody declared.
+	var available: Variant = entry.get("available")
+	if not available is bool:
+		return false
+	return not available
 
 
 func _on_island_dock_edge_changed(edge: String) -> void:
@@ -1075,6 +1106,18 @@ func _on_connected(settings: Dictionary, warnings: Array) -> void:
 	_greet_on_start_once()
 	if _app_ready and options.has("report"):
 		_write_report()
+
+
+## The capability table changed, which happens on the handshake and again on every
+## saved document. Only one thing here depends on it: whether the island module
+## is allowed to answer at all. Stopping the poll immediately is what makes the
+## 功能 page's switch feel like a switch instead of a switch that takes effect
+## after a restart.
+func _on_capabilities(_features: Dictionary, _personas: Array) -> void:
+	if island_window != null and _island_module_off():
+		_island_pending = ""
+		_island_balance_pending = ""
+		island_window.apply_status({})
 
 func _on_settings_received(settings: Dictionary) -> void:
 	var previous := saved_settings

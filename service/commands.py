@@ -73,7 +73,13 @@ def _settings_update(request, store, ctx):
     except OSError:
         raise ProtocolError('save_failed', 'Settings were not saved; last successful values retained.',
                             request['id']) from None
-    return 'result', {'settings': saved}
+    # The capability table travels with every saved document, not only with the
+    # handshake: switching a module off is exactly the moment the table changes,
+    # and a client that only refreshed on `hello` would keep polling a command
+    # that now answers `feature_disabled` forever. The table is derived, never
+    # stored — no secret and nothing to persist.
+    return 'result', {'settings': saved,
+                      'features': _advertised_capabilities(store)}
 
 
 def _shutdown(request, store, ctx):

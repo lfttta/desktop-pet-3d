@@ -36,6 +36,8 @@ func _run() -> void:
 	await _test_effect_off_has_no_visible_impact()
 	await _test_bubble_path_does_not_pulse()
 	await _test_no_other_chat_signal_pulses()
+	await _test_switched_off_island_stops_polling()
+	await _test_absent_capability_keeps_polling()
 	print("ISLAND_EFFECTS_WIRING_TESTS checks=", checks, " failures=", failures)
 	quit(0 if failures == 0 else 1)
 
@@ -167,6 +169,71 @@ func _test_no_other_chat_signal_pulses() -> void:
 	island.free()
 
 
+## The 功能 page's island module switch is *not* the capsule's own `island.enabled`
+## switch, so both can be on screen with the module off. In that state the service
+## refuses every `island.status` with `feature_disabled`, which is one wasted round
+## trip per second and a capsule stuck on `--`. This asserts the poll is skipped; a
+## source grep for the capability name would pass even if the call remained.
+func _test_switched_off_island_stops_polling() -> void:
+	var island = await _recorder()
+	var parts := await _main_with_chat(island, {"enabled": true, "show_replies": true})
+	var main = parts[0]
+	var fake = parts[1]
+	island.visible = true
+	main._island_poll_ms = -1000
+
+	fake.features = {"island": {"available": true}}
+	main.client = fake
+	main._poll_island()
+	check(fake.requests.size() == 1, "an available island asks once, got %d"
+		% fake.requests.size())
+	check(fake.requests[0].type == "island.status", "the first poll asks for a sample")
+	check(not main._island_module_off(), "an available island reads as on")
+
+	# The switch flips: same visible capsule, module now off.
+	fake.features = {"island": {"available": false, "reason": "在设置里已关闭该功能。"}}
+	main._island_pending = ""
+	main._island_poll_ms = -1000
+	main._poll_island()
+	check(main._island_module_off(), "a switched-off island reads as off")
+	check(fake.requests.size() == 1, "a switched-off island sends nothing, got %d requests"
+		% fake.requests.size())
+	check(island.status.is_empty(), "a switched-off island renders no stale sample")
+
+	main.chat_window = null
+	parts[3].free()
+	parts[1].free()
+	main.free()
+	island.free()
+
+
+## An older service advertises no `features` map at all. Treating that as "off"
+## would take a working capsule away from every install that predates the page.
+func _test_absent_capability_keeps_polling() -> void:
+	var island = await _recorder()
+	var parts := await _main_with_chat(island, {"enabled": true, "show_replies": true})
+	var main = parts[0]
+	var fake = parts[1]
+	island.visible = true
+	main._island_poll_ms = -1000
+
+	fake.features = {}
+	main.client = fake
+	check(not main._island_module_off(), "an absent table is not a switch")
+	main._poll_island()
+	check(fake.requests.size() == 1, "an absent table keeps polling, got %d"
+		% fake.requests.size())
+
+	fake.features = {"island": {"available": "yes"}}
+	check(not main._island_module_off(), "a malformed entry is not a switch")
+
+	main.chat_window = null
+	parts[3].free()
+	parts[1].free()
+	main.free()
+	island.free()
+
+
 ## An island that records reply pulses but otherwise behaves like the shipping
 ## one: the pulse gate (event_effects) and the counter stay the real code's, so
 ## the visible-effect assertions above are not a test-local re-implementation.
@@ -243,3 +310,11 @@ class FakeClient extends Node:
 	func request(type: String, payload: Dictionary, _timeout := 8.0) -> String:
 		requests.append({"type": type, "payload": payload.duplicate(true)})
 		return "fake-%d" % requests.size()
+
+	## The same reader `service_client.gd` exposes, so `main.gd`'s capability
+	## checks run against real code rather than a test-local shim.
+	func feature(name: String) -> Dictionary:
+		var value: Variant = features.get(name, {})
+		if value is Dictionary:
+			return value
+		return {}

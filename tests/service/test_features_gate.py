@@ -111,6 +111,33 @@ def test_a_switched_off_module_is_advertised_as_unavailable(tmp_path):
     assert table['chat']['commands']
 
 
+def test_a_saved_document_carries_the_new_capability_table(tmp_path):
+    """Switching a module off must reach the app in the same reply.
+
+    The handshake is the only other place the table is sent, so without this a
+    client would keep polling a command the service has started refusing until
+    it restarted — one wasted round trip per second for as long as the window
+    stayed open.
+    """
+    store = SettingsStore(tmp_path)
+    result = dispatch({'id': 'x', 'type': 'settings.update',
+                       'payload': {'features': {'enabled': ['memory']}}}, store)
+    assert result[0] == 'result'
+    table = result[1]['features']
+    assert table['memory']['available'] is True
+    assert table['island']['available'] is False
+    # The document itself still travels, so the page can re-render from one reply.
+    assert result[1]['settings']['features']['enabled'] == ['memory']
+
+
+def test_a_read_only_settings_fetch_still_answers_plainly(tmp_path):
+    """`settings.get` may omit the table; nothing may start depending on it."""
+    store = SettingsStore(tmp_path)
+    result = dispatch({'id': 'x', 'type': 'settings.get', 'payload': {}}, store)
+    assert result[0] == 'result'
+    assert result[1]['settings']['features']['enabled']
+
+
 def test_an_absent_group_means_unconstrained_not_everything_off():
     """An upgraded file has no features group; it must keep every module."""
     from types import SimpleNamespace

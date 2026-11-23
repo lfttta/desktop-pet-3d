@@ -239,7 +239,18 @@ func _test_chat_window() -> void:
 	check(window.input.editable == false, "input is locked while streaming")
 	fake.event(sent.id, "chat.delta", {"text": "你"})
 	fake.event(sent.id, "chat.delta", {"text": "好"})
-	var streamed := window.messages.get_child(window.messages.get_child_count() - 1) as Label
+	# A message is a card holding one label (schema v17 gave every message a
+	# card so the two looks share one node). The invariant is unchanged: both
+	# deltas land in the same, single label.
+	var streamed_card := window.messages.get_child(
+		window.messages.get_child_count() - 1) as PanelContainer
+	var streamed: Label = null
+	if streamed_card != null:
+		for inner in streamed_card.get_children():
+			if inner is Label:
+				streamed = inner
+	check(streamed_card != null and streamed_card.get_child_count() == 1,
+		"an assistant reply is one card holding one label")
 	check(streamed != null and streamed.text.contains("你好"), "deltas render into one assistant label")
 	fake.event(sent.id, "chat.done", {"message": {"content": "你好"}, "usage": {"total_tokens": 3}})
 	check(window.stop_button.disabled, "stop disables after completion")

@@ -155,7 +155,7 @@ def test_defaults_include_every_group_up_to_the_current_schema():
                                   MEMORY_ARCHIVE_DEFAULTS,
                                   MEMORY_COMPACTION_DEFAULTS, PERFORMANCE_DEFAULTS,
                                   SCHEMA_VERSION, VISION_DEFAULTS)
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION == 17
     assert DEFAULTS['schema_version'] == SCHEMA_VERSION
     assert DEFAULTS['memory']['compaction'] == {
         'enabled': False, 'model_compress': False, 'daily_limit': 20,

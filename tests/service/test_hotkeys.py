@@ -22,7 +22,7 @@ def _write(tmp_path, document):
 
 
 def test_v10_defaults_keep_hotkeys_group():
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION >= 10
     assert DEFAULTS['hotkeys'] == {
         'recover': 'Ctrl+Alt+F10', 'exit': 'Ctrl+Alt+Q', 'chat': 'Ctrl+Alt+C',
     }

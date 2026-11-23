@@ -14,7 +14,7 @@ from service.jsonutil import MAX_FRAME_BYTES, dumps, loads
 from service.character_catalog import ALLOWED_CHARACTER_IDS
 from service.persona import ALLOWED_PERSONA_IDS, DEFAULT_PERSONA_ID
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DEFAULTS_V1 = {
     'schema_version': 1, 'character_id': 'godette', 'scale': 1.0,
     'screen_id': '', 'user_name': '你',
@@ -341,9 +341,29 @@ DIALOGUE_DEFAULTS = {
     'roleplay_scene': '',
     'roleplay_cast': '',
     'reply_voice_enabled': True,
+    # Chat window appearance (v17). Two looks, three background sources and one
+    # opacity: each of these is a value the window reads on every open, so none
+    # of them needs a restart to take effect.
+    #
+    # `wide` is the card layout the reference calls 宽屏现代; `classic` is the
+    # plain-label layout this window shipped with. The default is `wide` because
+    # a chat surface with a background image needs cards to stay readable, and
+    # `solid` keeps that background flat so the default install looks unchanged.
+    'chat_style': 'wide',
+    'background_mode': 'solid',
+    'background_image': '',
+    # Matches the reference's default: enough transparency to see the background
+    # through a card, not enough to make text hard to read.
+    'card_opacity': 0.84,
 }
 DIALOGUE_SCENE_MAX = 500
 DIALOGUE_CAST_MAX = 600
+#: A stored path, not the image itself. Only the file is read, and only when the
+#: window paints, so a moved or deleted file degrades to the solid colour instead
+#: of breaking the window.
+BACKGROUND_IMAGE_MAX = 500
+CHAT_STYLES = ('wide', 'classic')
+CHAT_BACKGROUND_MODES = ('solid', 'theme', 'image')
 GREETING_DEFAULTS = {
     'enabled': True,
     'on_start': True,
@@ -965,6 +985,16 @@ def _validate_dialogue(key, value):
         return _string(value, DIALOGUE_SCENE_MAX)
     if key == 'roleplay_cast':
         return _string(value, DIALOGUE_CAST_MAX)
+    if key == 'chat_style':
+        return _choice(value, CHAT_STYLES, 'chat_style')
+    if key == 'background_mode':
+        return _choice(value, CHAT_BACKGROUND_MODES, 'background_mode')
+    if key == 'background_image':
+        return _string(value, BACKGROUND_IMAGE_MAX)
+    if key == 'card_opacity':
+        # 0 would make a card invisible and 1 leaves nothing to see the
+        # background through; both are legal, so only the range is enforced.
+        return _number(value, 0.0, 1.0)
     raise ValidationError('unsupported dialogue setting')
 
 
@@ -1243,6 +1273,10 @@ V13_TOP_LEVEL_KEYS = _V11_KEYS | {'island'}
 V14_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance'}
 #: A v15 file carries features but not the v16 dialogue group.
 V15_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance', 'features'}
+#: A v16 file carries the dialogue group. Its *keys* are not enough to tell it
+#: from a v17 file: v17 adds appearance keys inside that group, which is exactly
+#: why the migration fills them one by one instead of replacing the group.
+V16_TOP_LEVEL_KEYS = _V11_KEYS | {'island', 'balance', 'features', 'dialogue'}
 V12_TOP_LEVEL_KEYS = _V11_KEYS
 
 
@@ -1296,6 +1330,17 @@ def _add_missing_groups(document):
     hotkeys = migrated.get('hotkeys')
     if type(hotkeys) is dict:
         hotkeys.setdefault('chat', _chat_default_for(hotkeys))
+    # v17 adds the appearance keys inside the existing dialogue group. A v16
+    # document already carries the group, so `setdefault` on the group itself
+    # would leave the four v16 keys and nothing else — and validation of a
+    # group missing the new keys rejects the whole document, which the store
+    # answers by backing up and resetting it. Each key is filled on its own for
+    # the same reason `expression.tone` and `hotkeys.chat` are.
+    dialogue = migrated.get('dialogue')
+    if type(dialogue) is dict:
+        for name in ('chat_style', 'background_mode', 'background_image',
+                     'card_opacity'):
+            dialogue.setdefault(name, DIALOGUE_DEFAULTS[name])
     behavior = migrated.get('behavior')
     if type(behavior) is dict:
         behavior.setdefault('walk_enabled', BEHAVIOR_DEFAULTS['walk_enabled'])
@@ -1451,6 +1496,11 @@ def migrate_document(document):
     if (document.get('schema_version') == 15
             and document.keys() == V15_TOP_LEVEL_KEYS):
         # v16 only adds the dialogue group; `_add_missing_groups` fills it.
+        return _upgrade_v11(document), True
+    if (document.get('schema_version') == 16
+            and document.keys() == V16_TOP_LEVEL_KEYS):
+        # v17 only adds keys inside the dialogue group, which
+        # `_add_missing_groups` fills without touching the stored ones.
         return _upgrade_v11(document), True
     return document, False
 

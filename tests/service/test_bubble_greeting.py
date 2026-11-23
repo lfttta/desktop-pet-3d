@@ -53,7 +53,7 @@ def _write(tmp_path, document):
 
 
 def test_v9_defaults_keep_bubble_and_greeting_groups():
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION >= 9
     assert DEFAULTS['bubble'] == {
         'enabled': True, 'duration_seconds': 4, 'show_replies': True,
     }

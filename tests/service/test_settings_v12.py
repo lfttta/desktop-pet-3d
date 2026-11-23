@@ -24,7 +24,7 @@ def _write(tmp_path, document):
 
 
 def test_v12_defaults_describe_one_endpoint():
-    assert SCHEMA_VERSION == 16
+    assert SCHEMA_VERSION >= 12
     ai = DEFAULTS['ai']
     assert type(ai['providers']) is dict
     assert list(ai['providers']) == ['default']
@@ -157,14 +157,15 @@ def test_v11_document_reshapes_the_ai_group(tmp_path):
     }
     _write(tmp_path, v11)
     store = SettingsStore(tmp_path)
-    assert store.settings['schema_version'] == 16
+    assert store.settings['schema_version'] == SCHEMA_VERSION
     assert store.settings['ai']['temperature'] == AI_DEFAULTS['temperature']
     assert store.settings['ai']['providers'] == AI_DEFAULTS['providers']
     assert store.settings['ai']['active'] == 'default'
     assert store.settings['ai']['web_search'] == WEB_SEARCH_DEFAULTS
     # Other groups are untouched by the ai reshape.
     assert store.settings['memory'] == DEFAULTS['memory']
-    assert any('schema version 16' in warning for warning in store.warnings)
+    assert any('schema version %d' % SCHEMA_VERSION in warning
+               for warning in store.warnings)
 
 
 @pytest.mark.parametrize('version, dropped', [
@@ -197,7 +198,7 @@ def test_every_older_version_also_gets_the_ai_reshape(tmp_path, version, dropped
         document.pop(key, None)
     _write(tmp_path, document)
     store = SettingsStore(tmp_path)
-    assert store.settings['schema_version'] == 16
+    assert store.settings['schema_version'] == SCHEMA_VERSION
     assert isinstance(store.settings['ai'].get('providers'), dict)
     assert store.settings['ai']['providers'] == AI_DEFAULTS['providers']
     assert store.settings['ai']['active'] == 'default'

@@ -133,10 +133,28 @@ const DIALOGUE_DEFAULTS := {
 	# straight to the speech player, so replies that asked to be read were read.
 	# This switch is the user's opt-out, not a factory-off default.
 	"reply_voice_enabled": true,
+	# Chat window appearance (schema v17). `wide` is the card layout; `classic`
+	# is the plain-label layout the window shipped with.
+	"chat_style": "wide",
+	"background_mode": "solid",
+	"background_image": "",
+	"card_opacity": 0.84,
 }
 const DIALOGUE_SCHEMA := 16
 const DIALOGUE_SCENE_MAX := 500
 const DIALOGUE_CAST_MAX := 600
+## The appearance keys arrived in schema v17 inside the same `dialogue` group.
+## They are gated separately from the v16 keys: a v16 service accepts the group
+## but rejects an unknown key, and it rejects the *whole patch*, so sending an
+## appearance key to it would silently throw away the role-play change too.
+const APPEARANCE_SCHEMA := 17
+const BACKGROUND_IMAGE_MAX := 500
+## Label, stored value. One list drives the combo box, the value lookup and the
+## test, so a new choice cannot exist in one place and be missing from another.
+const CHAT_STYLE_CHOICES := [["宽屏卡片", "wide"], ["紧凑经典", "classic"]]
+const CHAT_BACKGROUND_CHOICES := [["纯色", "solid"], ["内置渐变", "theme"],
+	["自定义图片", "image"]]
+const CHAT_IMAGE_FILTER := "*.png, *.jpg, *.jpeg, *.webp, *.bmp"
 ## `ai.verify_ssl` arrived with the same v16 step as the dialogue group, so the
 ## page gates the TLS switch on that version: a v12-v15 service rejects an
 ## unknown endpoint field and would drop the whole patch.
@@ -439,6 +457,15 @@ var dialogue_roleplay_enabled: CheckButton
 var dialogue_roleplay_scene: TextEdit
 var dialogue_roleplay_cast: TextEdit
 var dialogue_reply_voice: CheckButton
+var dialogue_chat_style: OptionButton
+var dialogue_background: OptionButton
+var dialogue_image_row: HBoxContainer
+var dialogue_background_image: LineEdit
+var dialogue_image_browse: Button
+var dialogue_image_status: Label
+var dialogue_card_opacity: HSlider
+var dialogue_card_opacity_value: Label
+var _image_dialog: FileDialog
 var ai_provider: LineEdit
 var ai_chat_path: LineEdit
 var ai_currency: LineEdit
@@ -1143,6 +1170,54 @@ func _build_ai_page() -> void:
 	dialogue_reply_voice = CheckButton.new()
 	dialogue_reply_voice.text = "念出助手回复"
 	_row(page, "念出助手回复", dialogue_reply_voice)
+	_section(page, "对话窗口外观")
+	dialogue_chat_style = OptionButton.new()
+	for choice in CHAT_STYLE_CHOICES:
+		dialogue_chat_style.add_item(choice[0])
+		dialogue_chat_style.set_item_metadata(dialogue_chat_style.item_count - 1,
+			choice[1])
+	dialogue_chat_style.item_selected.connect(func(_index: int):
+		_refresh_dialogue_controls())
+	_row(page, "窗口样式", dialogue_chat_style)
+	dialogue_background = OptionButton.new()
+	for choice in CHAT_BACKGROUND_CHOICES:
+		dialogue_background.add_item(choice[0])
+		dialogue_background.set_item_metadata(dialogue_background.item_count - 1,
+			choice[1])
+	dialogue_background.item_selected.connect(func(_index: int):
+		_refresh_dialogue_controls())
+	_row(page, "对话背景", dialogue_background)
+	dialogue_image_row = HBoxContainer.new()
+	dialogue_background_image = LineEdit.new()
+	dialogue_background_image.placeholder_text = "本地图片路径，只读取，不上传"
+	dialogue_background_image.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dialogue_background_image.text_changed.connect(func(_text: String):
+		_refresh_dialogue_controls())
+	dialogue_image_row.add_child(dialogue_background_image)
+	dialogue_image_browse = Button.new()
+	dialogue_image_browse.text = "浏览…"
+	dialogue_image_browse.pressed.connect(_pick_background_image)
+	dialogue_image_row.add_child(dialogue_image_browse)
+	_row(page, "背景图片", dialogue_image_row)
+	dialogue_image_status = Label.new()
+	dialogue_image_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	dialogue_image_status.add_theme_color_override("font_color", Color("d8a657"))
+	page.add_child(dialogue_image_status)
+	var opacity_box := HBoxContainer.new()
+	dialogue_card_opacity = HSlider.new()
+	dialogue_card_opacity.min_value = 0.0
+	dialogue_card_opacity.max_value = 1.0
+	dialogue_card_opacity.step = 0.01
+	dialogue_card_opacity.custom_minimum_size = Vector2(180, 0)
+	dialogue_card_opacity.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dialogue_card_opacity.value_changed.connect(func(_value: float):
+		dialogue_card_opacity_value.text = "%d%%" % int(roundf(
+			float(dialogue_card_opacity.value) * 100.0)))
+	opacity_box.add_child(dialogue_card_opacity)
+	dialogue_card_opacity_value = Label.new()
+	dialogue_card_opacity_value.text = "84%"
+	opacity_box.add_child(dialogue_card_opacity_value)
+	_row(page, "卡片不透明度", opacity_box)
 	_section(page, "证书")
 	ai_verify_ssl_skip = CheckButton.new()
 	ai_verify_ssl_skip.text = "跳过 SSL 证书校验"
@@ -1565,6 +1640,12 @@ func populate(settings: Dictionary) -> void:
 	dialogue_roleplay_scene.text = str(dialogue.roleplay_scene)
 	dialogue_roleplay_cast.text = str(dialogue.roleplay_cast)
 	dialogue_reply_voice.button_pressed = bool(dialogue.reply_voice_enabled)
+	_select_option(dialogue_chat_style, str(dialogue.chat_style))
+	_select_option(dialogue_background, str(dialogue.background_mode))
+	dialogue_background_image.text = str(dialogue.background_image)
+	dialogue_card_opacity.value = float(dialogue.card_opacity)
+	dialogue_card_opacity_value.text = "%d%%" % int(roundf(
+		float(dialogue.card_opacity) * 100.0))
 	_dialogue_baseline = dialogue.duplicate(true)
 	_refresh_dialogue_controls()
 	var embedding := _group(ai, "embedding")
@@ -2103,7 +2184,56 @@ func _dialogue_group(stored: Dictionary) -> Dictionary:
 		group[key] = raw if raw is bool else bool(DIALOGUE_DEFAULTS[key])
 	group.roleplay_scene = str(group.roleplay_scene).substr(0, DIALOGUE_SCENE_MAX)
 	group.roleplay_cast = str(group.roleplay_cast).substr(0, DIALOGUE_CAST_MAX)
+	# A value outside a closed vocabulary renders the combo's first option
+	# anyway, so it is normalised here rather than left to disagree with what the
+	# page shows (which would then look like an unsaved edit).
+	group.chat_style = _choice_value(CHAT_STYLE_CHOICES,
+		str(group.chat_style), DIALOGUE_DEFAULTS.chat_style)
+	group.background_mode = _choice_value(CHAT_BACKGROUND_CHOICES,
+		str(group.background_mode), DIALOGUE_DEFAULTS.background_mode)
+	group.background_image = str(group.background_image).substr(0, BACKGROUND_IMAGE_MAX)
+	var opacity: Variant = group.card_opacity
+	# Clamped here as well as in the window: the slider cannot go past 1, so a
+	# stored 9.0 that was only clamped by the widget would look like an edit the
+	# moment the page is saved.
+	group.card_opacity = clampf(_opacity_round(float(opacity)), 0.0, 1.0) \
+		if (opacity is float or opacity is int) else DIALOGUE_DEFAULTS.card_opacity
 	return group
+
+
+## The stored value of one `[label, value]` choice, or `fallback` when the stored
+## string is not in the list.
+func _choice_value(choices: Array, stored: String, fallback: String) -> String:
+	for choice in choices:
+		if str(choice[1]) == stored:
+			return stored
+	return fallback
+
+
+## Two decimals, in the same form the slider produces. Rounding here as well as
+## when reading the slider is what keeps an untouched 84% from looking edited:
+## `snappedf` would give 0.8400000000000001 and never equal the stored 0.84.
+func _opacity_round(value: float) -> float:
+	return roundf(value * 100.0) / 100.0
+
+
+## Reads one combo box back as its stored value.
+func _option_value(button: OptionButton) -> String:
+	if button == null or button.selected < 0:
+		return ""
+	return str(button.get_item_metadata(button.selected))
+
+
+## Selects the option carrying `value`; falls back to the first one.
+func _select_option(button: OptionButton, value: String) -> void:
+	if button == null:
+		return
+	for index in range(button.item_count):
+		if str(button.get_item_metadata(index)) == value:
+			button.select(index)
+			return
+	if button.item_count > 0:
+		button.select(0)
 
 
 ## The `dialogue` patch: only the keys the controls now disagree with the
@@ -2117,6 +2247,15 @@ func _dialogue_patch() -> Dictionary:
 		"roleplay_cast": _text_edit_value(dialogue_roleplay_cast, DIALOGUE_CAST_MAX),
 		"reply_voice_enabled": dialogue_reply_voice.button_pressed,
 	}
+	# Appearance keys only travel to a service that knows them. A v16 service
+	# validates the group strictly, so an unknown key would reject the whole
+	# patch — the role-play edit above included.
+	if _supports_schema(APPEARANCE_SCHEMA):
+		current["chat_style"] = _option_value(dialogue_chat_style)
+		current["background_mode"] = _option_value(dialogue_background)
+		current["background_image"] = dialogue_background_image.text.strip_edges()\
+			.substr(0, BACKGROUND_IMAGE_MAX)
+		current["card_opacity"] = _opacity_round(float(dialogue_card_opacity.value))
 	var patch := {}
 	for key in current.keys():
 		if current[key] != _dialogue_baseline.get(key):
@@ -2139,6 +2278,74 @@ func _refresh_dialogue_controls() -> void:
 	# `TextEdit.editable` greys the field the same way a locked LineEdit does.
 	dialogue_roleplay_scene.editable = dialogue_ready and roleplay
 	dialogue_roleplay_cast.editable = dialogue_ready and roleplay
+	var appearance_ready := ready and _supports_schema(APPEARANCE_SCHEMA)
+	dialogue_chat_style.disabled = not appearance_ready
+	dialogue_background.disabled = not appearance_ready
+	var image_mode := _option_value(dialogue_background) == "image"
+	dialogue_background_image.editable = appearance_ready and image_mode
+	dialogue_image_browse.disabled = not (appearance_ready and image_mode)
+	# The card opacity only exists in the card layout; the classic look has no
+	# card to fade, so the control says so instead of accepting a value that
+	# changes nothing.
+	var card_style := _option_value(dialogue_chat_style) == "wide"
+	dialogue_card_opacity.editable = appearance_ready and card_style
+	dialogue_card_opacity_value.add_theme_color_override("font_color",
+		Color("e6ecf5") if appearance_ready and card_style else Color("7c8794"))
+	_refresh_image_status(appearance_ready, image_mode, card_style)
+
+
+## The line under the image row: what the file is, or why it cannot be used.
+##
+## The window is the one that knows whether the file decodes, but the window is
+## closed most of the time; the page therefore checks what it can without
+## decoding (existence, extension) and leaves "unreadable image" to the window.
+func _refresh_image_status(appearance_ready: bool, image_mode: bool,
+		card_style: bool) -> void:
+	if dialogue_image_status == null:
+		return
+	if not appearance_ready:
+		dialogue_image_status.text = "当前后台服务版本不支持外观设置，升级后才能修改。"
+		return
+	if not card_style:
+		dialogue_image_status.text = "紧凑经典会隐藏消息卡片，卡片不透明度在那里不起作用。"
+		return
+	if not image_mode:
+		dialogue_image_status.text = ""
+		return
+	var path := dialogue_background_image.text.strip_edges()
+	if path.is_empty():
+		dialogue_image_status.text = "还没有选择图片。"
+		return
+	if not FileAccess.file_exists(path):
+		dialogue_image_status.text = "找不到这个文件。"
+		return
+	dialogue_image_status.text = "已选择：%s（只在本机读取，不上传）" % path.get_file()
+
+
+## Opens the file picker for the background image.
+##
+## The dialog is created on first use and kept: building it eagerly would cost a
+## window object in every headless test that never picks an image, and the
+## settings page is constructed in nearly all of them.
+func _pick_background_image() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if _image_dialog == null:
+		_image_dialog = FileDialog.new()
+		_image_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+		_image_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		_image_dialog.add_filter(CHAT_IMAGE_FILTER, "图片")
+		_image_dialog.title = "选择对话背景图片"
+		_image_dialog.size = Vector2i(720, 480)
+		_image_dialog.file_selected.connect(func(path: String): _use_background_image(path))
+		add_child(_image_dialog)
+	_image_dialog.popup_centered()
+
+## Takes one picked path, switches the mode to image and re-renders the row.
+func _use_background_image(path: String) -> void:
+	dialogue_background_image.text = path
+	_select_option(dialogue_background, "image")
+	_refresh_dialogue_controls()
 
 
 ## The inverted TLS switch: the endpoint stores the positive policy, the page

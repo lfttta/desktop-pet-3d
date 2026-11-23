@@ -25,17 +25,21 @@ def _write(tmp_path, document):
 
 
 def test_v16_defaults_describe_the_dialogue_group():
-    assert SCHEMA_VERSION == 16
+    # v16 is a historical version now; the group it introduced still has to hold
+    # its original four keys with the values it shipped them at.
+    assert SCHEMA_VERSION >= 16
     assert DEFAULTS['schema_version'] == SCHEMA_VERSION
     # `reply_voice_enabled` ships on: that is the pre-v16 behaviour, when the
     # app wired a reply's spoken line straight to the player. The switch is the
     # user's opt-out.
-    assert DEFAULTS['dialogue'] == DIALOGUE_DEFAULTS == {
+    for key, value in {
         'roleplay_enabled': False,
         'roleplay_scene': '',
         'roleplay_cast': '',
         'reply_voice_enabled': True,
-    }
+    }.items():
+        assert DIALOGUE_DEFAULTS[key] == value, key
+        assert DEFAULTS['dialogue'][key] == value, key
     # The endpoint key ships verifying, which is the behaviour the transport
     # already had before the key existed.
     assert AI_PROVIDER_DEFAULTS['verify_ssl'] is True
@@ -53,7 +57,9 @@ def test_dialogue_values_round_trip(tmp_path):
         'roleplay_cast': '你是收银员小满，用户是常来的客人。',
         'reply_voice_enabled': True,
     }})
-    assert saved['dialogue'] == {
+    assert {key: saved['dialogue'][key] for key in (
+        'roleplay_enabled', 'roleplay_scene', 'roleplay_cast',
+        'reply_voice_enabled')} == {
         'roleplay_enabled': True,
         'roleplay_scene': '雨夜的便利店，她值班。',
         'roleplay_cast': '你是收银员小满，用户是常来的客人。',

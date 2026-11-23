@@ -50,6 +50,7 @@ func _run() -> void:
 	await _test_segment_states()
 	await _test_width_discipline()
 	await _test_window_fits_its_content()
+	await _test_samples_do_not_walk_a_free_capsule()
 	_test_shrink_pipeline()
 	_test_anchored_x()
 	_test_dock_edges()
@@ -372,6 +373,68 @@ func _test_window_fits_its_content() -> void:
 	check(right <= float(island.size.x) + 0.5,
 		"the row's rightmost edge (%.1f) stays inside the window (%d)"
 			% [right, island.size.x])
+	island.free()
+
+
+## A free capsule that keeps receiving samples must not move on its own.
+##
+## The gap between two segments was built 19 + 1 + 19 = 39 px wide while
+## `row_width` counted the 19 px slot, so every render shrank the window to the
+## plan and then grew it to the panel's real minimum. Only the shrink re-anchored,
+## so in the right third of the screen each status sample walked the capsule 40 px
+## further right — once a second, with nothing clicked — until the edge clamped it.
+## Both halves are asserted here: the layout needs exactly what the plan says, and
+## a sequence of samples leaves the window where the user put it.
+func _test_samples_do_not_walk_a_free_capsule() -> void:
+	var island := Island.new()
+	var real_measure := func(text: String, font_size: int) -> float:
+		return ThemeDB.fallback_font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT,
+			-1, font_size).x
+	island.measure_text = real_measure
+	island.now_clock = func(): return {"hour": 16, "minute": 23, "weekday": 5}
+	root.add_child(island)
+	await process_frame
+	island.open(Rect2i(0, 0, 2560, 1392))
+	island.set_metrics(["network"])
+	var sample := func(text: String) -> Dictionary:
+		return {"segments": {"network": {"id": "network", "state": "ok",
+			"text": text, "max_text": "↓1023M ↑1023M 999ms", "label": ""}}}
+	island.apply_status(sample.call("↓1K ↑342K 23ms"))
+	await process_frame
+	var start_position := island.position
+	var start_width := island.size.x
+	# The layout must need no more than the plan says, or `_fit_width` has to grow
+	# the window after anchoring and the two widths can drift apart again.
+	var planned: Dictionary = Island.plan_row(island.compose_segments(), 2000,
+		real_measure)
+	check(island.panel.get_combined_minimum_size().x
+			<= float(planned["width"]) + 0.5,
+		"the row needs no more than its plan (%d px of %d)"
+			% [island.size.x, planned["width"]])
+	for index in 12:
+		island.apply_status(sample.call("↓%dK ↑%dB %dms" % [index + 1, index * 7, index]))
+		await process_frame
+	check(island.position == start_position,
+		"samples alone do not move a free capsule (started %s, now %s)"
+			% [start_position, island.position])
+	check(island.size.x == start_width,
+		"samples alone do not resize a free capsule (%d -> %d)"
+			% [start_width, island.size.x])
+	# A plan narrower than the layout must still be resolved in one step. The
+	# window ends at the panel's width and x is anchored exactly once for that
+	# width; shrinking to the estimate first and growing afterwards — with only
+	# the shrink anchored — is the same walk wearing a different coat.
+	var panel_min := int(island.panel.get_combined_minimum_size().x)
+	var before_position := island.position
+	var before_width := island.size.x
+	island._fit_width({"width": 100})
+	check(island.size.x == panel_min,
+		"a too-narrow plan ends at the layout's width (%d, panel %d)"
+			% [island.size.x, panel_min])
+	var expected := Island.anchored_x(before_position.x, before_width, panel_min, 0, 2560)
+	check(island.position.x == expected,
+		"a two-width plan anchors once (%d, expected %d)"
+			% [island.position.x, expected])
 	island.free()
 
 

@@ -430,7 +430,12 @@ func _ensure_nodes() -> void:
 	_glass_sheen.visible = false
 	panel.add_child(_glass_sheen)
 	row = HBoxContainer.new()
-	row.add_theme_constant_override("separation", SEGMENT_SLOT)
+	# A segment gap is `SEGMENT_SLOT` wide and the divider sits in the middle of
+	# it, so each side of the divider takes half the slot: 9 + 1 + 9 = 19. Using
+	# `SEGMENT_SLOT` as the separation made every gap 19 + 1 + 19 = 39 px while
+	# `row_width` still counted 19 — 20 px per gap the window had to grow to
+	# cover, and that grow moved the capsule on every sample (see `_fit_width`).
+	row.add_theme_constant_override("separation", (SEGMENT_SLOT - DIVIDER_WIDTH) / 2)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.add_child(row)
@@ -1127,13 +1132,20 @@ func _fit_width(plan: Dictionary) -> void:
 	if _mode == "docked":
 		# The strip's own geometry is owned by `_enter_dock` / `_slide_out`.
 		return
-	var width := maxi(MIN_WIDTH, int(plan.get("width", MIN_WIDTH)))
 	var height := CAPSULE_HEIGHT + CAPSULE_INSET * 2
+	# The plan is arithmetic on the declared samples; the panel's minimum width is
+	# what the real font and spacing need. They must be reconciled *before* the
+	# window is touched, and the window must be set once.
+	#
+	# Setting the estimate first and correcting to the measurement afterwards is
+	# what made a free capsule walk across the screen: each sample shrank the
+	# window to the plan (re-anchored by +20 px per gap in the right third of the
+	# screen), then grew it back to the measurement without undoing the anchor —
+	# a net 40 px per status sample, one step a second, until the edge clamped it.
+	var width := maxi(MIN_WIDTH, int(plan.get("width", MIN_WIDTH)))
+	if panel != null:
+		width = maxi(width, int(panel.get_combined_minimum_size().x))
 	var old := size
-	# No early return on "size already matches the plan": the plan is arithmetic
-	# on the declared samples, while the panel's minimum width is what the real
-	# font and the real spacing need. They disagree by a few pixels, and the row
-	# tail gets clipped by exactly that much. The check below is the authority.
 	var anchor := position.x
 	if work_area.size.x > 0:
 		anchor = anchored_x(position.x, old.x, width,
@@ -1142,21 +1154,9 @@ func _fit_width(plan: Dictionary) -> void:
 	position.x = anchor
 	if work_area.size.x > 0 and work_area.size.y > 0:
 		_clamp_to_work(work_area)
-	# A row wider than the window it is drawn in gets its tail clipped, and the
-	# clipped part is a real reading the user loses. If the panel still reports a
-	# larger minimum width than the window after this, `_fit_width` failed to
-	# account for something the layout needs.
-	var needed := MIN_WIDTH
-	if panel != null:
-		needed = maxi(needed, int(panel.get_combined_minimum_size().x))
-	if needed > size.x:
-		# Grow to what the layout actually needs rather than clip: the measurement
-		# is the authority, this arithmetic is the estimate.
-		size = Vector2i(needed, height)
-		if work_area.size.x > 0:
-			position.x = anchored_x(position.x, size.x, needed,
-				work_area.position.x, work_area.size.x)
-			_clamp_to_work(work_area)
+	# A label's minimum size can settle a frame later than this call; that late
+	# correction is `_settle_minimum_width`'s job, and it anchors the grow it
+	# makes. Correcting twice inside this function is what used to drift.
 
 
 # -- status ----------------------------------------------------------------

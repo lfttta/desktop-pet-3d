@@ -502,6 +502,12 @@ func _on_island_clicked() -> void:
 	if String(island_window.click_action) == "toggle_pet":
 		_handle_tray(1)
 		return
+	# An open card closes on the next click of its own capsule. Without this the
+	# only way out was waiting out the 15 s collapse, and while the pointer rested
+	# on the card even that was paused — so the card could not be dismissed at all.
+	if island_card != null and island_card.visible:
+		island_card.close()
+		return
 	if hidden and bool(island_window.hidden_chat):
 		_open_chat()
 		return

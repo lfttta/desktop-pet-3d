@@ -120,6 +120,23 @@ func _init() -> void:
 
 func _ready() -> void:
 	_ensure_nodes()
+	# Closing the window (its X, or Alt+F4) has to actually hide the card: a
+	# borderless window that ignores `close_requested` would leave the app
+	# believing a card is on screen that the user saw disappear.
+	close_requested.connect(close)
+
+
+## Escape dismisses an open card.
+##
+## The card can take focus (`unfocusable` is false so its buttons work), which is
+## what lets it receive this key. Escape is the keyboard user's only way out
+## besides waiting out the collapse clock.
+func _input(event: InputEvent) -> void:
+	if not visible:
+		return
+	if event.is_action_pressed("ui_cancel"):
+		close()
+		get_viewport().set_input_as_handled()
 
 
 func _process(_delta: float) -> void:

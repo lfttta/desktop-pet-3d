@@ -63,6 +63,10 @@ func _run() -> void:
 	await _test_event_effects()
 	await _test_edge_dock_off_releases_the_strip()
 	await _test_drag_threshold_and_click()
+	await _test_drag_is_clamped_to_the_work_area()
+	await _test_a_drag_to_the_edge_still_docks()
+	await _test_dragging_out_of_a_dock_restores_the_capsule()
+	await _test_click_on_a_peeked_capsule_acts()
 	await _test_drag_persistence()
 	await _test_config_round_trip()
 	await _test_settings_group()
@@ -1035,14 +1039,168 @@ func _test_drag_threshold_and_click() -> void:
 		"crossing the capsule without pressing leaves it where it was, got %s"
 			% [island.position])
 
-	# The window follows the pointer offset once the drag begins.
+	# The window follows the pointer offset once the drag begins. The previous
+	# drag ended at the screen edge, which docks the capsule; a grab out of a dock
+	# deliberately centres the capsule on the pointer instead of preserving the
+	# offset, so the plain-offset case is asserted on a capsule that is not docked.
+	if island.is_docked():
+		island.apply_settings({"edge_dock": false})
+		await process_frame
 	island.begin_drag(island.position + Vector2i(20, 20))
 	island.drag_to(Vector2i(600, 700))
 	check(island.position == Vector2i(580, 680),
-		"the window follows the pointer offset, got %s" % [island.position])
+		"the window follows the pointer offset, got %s size %s work %s"
+			% [island.position, island.size, work])
 	island.end_drag(work)
 	check(island.position == Vector2i(580, 680),
 		"an in-bounds release keeps the dropped position")
+	island.free()
+
+
+## The capsule must stop at the work-area edge while it is being dragged, not
+## hang off the screen and jump back on release.
+func _test_drag_is_clamped_to_the_work_area() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+
+	var grab := Vector2i(20, 20)
+	island.begin_drag(island.position + grab)
+	# Far past the right and bottom edges, as a pointer that ran off the screen
+	# would be.
+	island.drag_to(Vector2i(4000, 4000))
+	check(island.position.x == work.size.x - island.size.x,
+		"a drag stops at the right edge, got x=%d (max %d)"
+			% [island.position.x, work.size.x - island.size.x])
+	check(island.position.y == work.size.y - island.size.y,
+		"a drag stops at the bottom edge, got y=%d" % island.position.y)
+	var dropped := island.position
+	# Back inside before releasing: a release at the edge docks the capsule, which
+	# is a different behaviour with its own tests. This one is about the drag.
+	island.drag_to(Vector2i(900, 500))
+	island.end_drag(work)
+	check(island.position == Vector2i(880, 480),
+		"an in-bounds release keeps the dropped position, got %s" % [island.position])
+
+	# Coming back from the edge resumes following the pointer exactly: the grab
+	# offset is never rewritten while the capsule is pinned.
+	island.begin_drag(island.position + grab)
+	island.drag_to(Vector2i(4000, 4000))
+	check(island.position.x == work.size.x - island.size.x,
+		"a second drag is clamped too, got x=%d" % island.position.x)
+	island.drag_to(Vector2i(800, 600))
+	check(island.position == Vector2i(780, 580),
+		"a clamped drag resumes following at the same offset, got %s"
+			% [island.position])
+	island.end_drag(work)
+	island.free()
+
+
+## Docking on release is still allowed: clamping during the drag must not take it
+## away, only make the drop position match what the user saw.
+func _test_a_drag_to_the_edge_still_docks() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island.begin_drag(island.position + Vector2i(20, 20))
+	island.drag_to(Vector2i(4000, 4000))
+	var dragged := island.position
+	island.end_drag(work)
+	check(dragged.x == work.size.x - island.size.x or island.is_docked(),
+		"a release at the edge either docks or stays inside")
+	check(island.is_docked(), "releasing at the edge docks the capsule")
+	island.free()
+
+
+## Grabbing a docked strip has to turn it back into a capsule before it moves:
+## dragging a 16 px sliver tells the user nothing about what they are placing.
+func _test_dragging_out_of_a_dock_restores_the_capsule() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island.apply_status({})
+	await process_frame
+	var capsule_height := island.size.y
+	check(capsule_height > Island.STRIP_THICKNESS,
+		"the capsule is taller than a strip before docking, got %d" % capsule_height)
+
+	island._enter_dock("left", work)
+	check(island.size.x == Island.STRIP_THICKNESS,
+		"docking makes a 16 px strip, got %d" % island.size.x)
+
+	# Grab the strip and move far enough to start a drag.
+	var grab := Vector2i(8, 8)
+	island.begin_drag(island.position + grab)
+	island.drag_to(island.position + grab + Vector2i(Island.DRAG_THRESHOLD + 20, 60))
+	check(island.is_dragging(), "the strip drag started")
+	check(island.size.y == capsule_height and island.size.x > Island.STRIP_THICKNESS,
+		"the dragged capsule is its full size, got %s" % [island.size])
+	check(not island.is_docked(), "dragging out of the dock leaves the dock state")
+	# The pointer holds the capsule by its middle after a dock grab.
+	var cursor := Vector2i(900, 500)
+	island.drag_to(cursor)
+	check(island.position == cursor - Vector2i(island.size.x / 2, island.size.y / 2),
+		"the restored capsule centres on the pointer, got %s" % [island.position])
+	check(island.size.x == Island.row_width(island._visible_segments, fake_measure),
+		"the restored width is the row's own width, got %d" % island.size.x)
+	island.end_drag(work)
+	island.free()
+
+
+## A click while the capsule is peeked out of a dock must act, not slide out
+## again: the peeked capsule is an ordinary capsule on screen.
+func _test_click_on_a_peeked_capsule_acts() -> void:
+	var island := Island.new()
+	island.measure_text = fake_measure
+	island.now_clock = func(): return {"hour": 9, "minute": 5, "weekday": 1}
+	root.add_child(island)
+	await process_frame
+	var work := Rect2i(0, 0, 1920, 1040)
+	island.open(work)
+	await process_frame
+	island.apply_status({})
+	await process_frame
+	var clicks: Array = []
+	island.clicked.connect(func(): clicks.append(true))
+
+	island._enter_dock("left", work)
+	check(island.is_docked(), "the island is docked before the click test")
+	# A click on the resting strip only slides the capsule out.
+	island.begin_drag(island.position + Vector2i(4, 4))
+	island.end_drag(work)
+	check(clicks.is_empty(),
+		"a click on the resting strip slides out instead of acting, got %d clicks (mode=%s peek=%s)"
+			% [clicks.size(), island._mode, island._hover_peek])
+	check(island._hover_peek, "that click put the capsule on screen")
+	# The peeked capsule has to keep its readings. `_clear_row` used to empty
+	# `_visible_segments` on every render, so the slide-out measured an empty row
+	# and the capsule came out at MIN_WIDTH with no metric on it.
+	check(not island._visible_segments.is_empty(),
+		"the sliding capsule still knows its segments")
+	check(island.size.x > Island.MIN_WIDTH,
+		"the peeked capsule keeps its readings, got width %d" % island.size.x)
+
+	# The next click is a click on a capsule and must act.
+	island.begin_drag(island.position + Vector2i(island.size.x / 2, island.size.y / 2))
+	island.end_drag(work)
+	check(clicks.size() == 1,
+		"a click on the peeked capsule acts once, got %d (mode=%s peek=%s docked=%s)"
+			% [clicks.size(), island._mode, island._hover_peek, island.is_docked()])
 	island.free()
 
 

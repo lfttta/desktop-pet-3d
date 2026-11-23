@@ -38,6 +38,7 @@ func _run() -> void:
 	await _test_no_other_chat_signal_pulses()
 	await _test_switched_off_island_stops_polling()
 	await _test_absent_capability_keeps_polling()
+	await _test_clicking_the_capsule_closes_an_open_card()
 	print("ISLAND_EFFECTS_WIRING_TESTS checks=", checks, " failures=", failures)
 	quit(0 if failures == 0 else 1)
 
@@ -234,6 +235,39 @@ func _test_absent_capability_keeps_polling() -> void:
 	island.free()
 
 
+## An open card closes on the next click of its own capsule.
+##
+## Without this the card could not be dismissed at all: the only exit was the 15 s
+## collapse clock, and that clock is paused while the pointer rests on the card.
+func _test_clicking_the_capsule_closes_an_open_card() -> void:
+	var island := ClickableIsland.new()
+	var card := RecordingCard.new()
+	root.add_child(island)
+	root.add_child(card)
+	var main := MainProbe.new()
+	main.island_window = island
+	main.island_card = card
+
+	card.visible = true
+	main._on_island_clicked()
+	check(card.close_calls == 1, "a click on the capsule closes an open card")
+	check(not card.visible, "the card is hidden after that click")
+
+	# The toggle_pet action is not a card action: it must not touch the card.
+	island.click_action = "toggle_pet"
+	card.visible = true
+	main._on_island_clicked()
+	check(card.close_calls == 1,
+		"toggle_pet leaves an open card alone, got %d closes" % card.close_calls)
+	check(main.tray_actions == [1], "toggle_pet still shows or hides the pet")
+
+	main.island_window = null
+	main.island_card = null
+	main.free()
+	island.free()
+	card.free()
+
+
 ## An island that records reply pulses but otherwise behaves like the shipping
 ## one: the pulse gate (event_effects) and the counter stay the real code's, so
 ## the visible-effect assertions above are not a test-local re-implementation.
@@ -285,9 +319,29 @@ class RecorderIsland extends Island:
 ## bubbles the reply paths would have shown (the TimerProbe pattern).
 class MainProbe extends MainWindow:
 	var bubbles: Array = []
+	var tray_actions: Array = []
 
 	func show_bubble(text: String, seconds := -1.0, _reply := false) -> void:
 		bubbles.append([text, seconds])
+
+	func _handle_tray(action: int) -> void:
+		tray_actions.append(action)
+
+
+## An island whose only behaviour here is the click contract main reads.
+class ClickableIsland extends Window:
+	var click_action := "expand"
+	var card_enabled := true
+	var hidden_chat := false
+
+
+## Records close() the way the real card hides itself.
+class RecordingCard extends Window:
+	var close_calls := 0
+
+	func close() -> void:
+		close_calls += 1
+		visible = false
 
 
 class SpeechProbe extends Node:

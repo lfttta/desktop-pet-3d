@@ -454,7 +454,10 @@ func _clear_row() -> void:
 	for child in row.get_children():
 		child.queue_free()
 		row.remove_child(child)
-	_visible_segments = []
+	# `_visible_segments` is deliberately left alone: it is what the capsule
+	# intends to show, not which nodes exist. Clearing it here meant every render
+	# left the member empty, so a capsule sliding out of a dock measured an empty
+	# row and came out at `MIN_WIDTH` with none of its readings.
 	_label_nodes = {}
 	_divider_nodes = []
 	_chip_node = null
@@ -1896,7 +1899,7 @@ func begin_drag(cursor: Vector2i) -> void:
 
 func drag_to(cursor: Vector2i) -> void:
 	if _dragging:
-		position = cursor - _drag_offset
+		_move_to(cursor - _drag_offset)
 		return
 	# No press, no drag: this is the pointer passing over the capsule.
 	if not _pressed:
@@ -1905,13 +1908,55 @@ func drag_to(cursor: Vector2i) -> void:
 		_dragging = true
 		# A drag cancels the docked strip: the user is choosing a new place.
 		if _mode == "docked":
-			_mode = "normal"
-			dock_edge = "none"
-			_apply_strip_visual(false)
-		position = cursor - _drag_offset
+			_leave_dock_for_drag()
+			# The grab was on a 16 px sliver; the capsule is now much larger, so
+			# the old offset would put its top-left corner on the pointer and the
+			# capsule would land half a screen away from where it was grabbed.
+			_drag_offset = Vector2i(size.x / 2, size.y / 2)
+		_move_to(cursor - _drag_offset)
 		# Announced after the geometry is settled so a listener that closes the
 		# card cannot observe a half-moved capsule.
 		drag_started.emit()
+
+
+## Moves the capsule so the pointer keeps its grab point, while staying inside
+## the work area.
+##
+## Clamping *during* the drag, not just on release, is what makes the capsule
+## show where it will land: without it the pointer reaches the screen edge with
+## 150 px of capsule still off-screen, and the release then jumps the capsule
+## back. A clamped drag stops at the edge instead — the same place the drop puts
+## it — and follows again as soon as the pointer comes back, because the offset
+## is never rewritten.
+func _move_to(target: Vector2i) -> void:
+	var work := work_area
+	if work.size.x <= 0 or work.size.y <= 0:
+		work = _current_work_area()
+		work_area = work
+	if work.size.x <= 0 or work.size.y <= 0:
+		position = target
+		return
+	position = Vector2i(
+		clampi(target.x, work.position.x,
+			maxi(work.position.x, work.position.x + work.size.x - size.x)),
+		clampi(target.y, work.position.y,
+			maxi(work.position.y, work.position.y + work.size.y - size.y)))
+
+
+## Turns a docked strip back into a draggable capsule.
+##
+## The strip is `STRIP_THICKNESS` wide, so a drag that started from it used to
+## move a 16 px sliver until the release restored the capsule — the user dragged
+## something that looked nothing like what they would drop.
+func _leave_dock_for_drag() -> void:
+	_mode = "normal"
+	dock_edge = "none"
+	_apply_strip_visual(false)
+	var capsule := Vector2i(
+		maxi(MIN_WIDTH, row_width(_visible_segments, _measure)),
+		CAPSULE_HEIGHT + CAPSULE_INSET * 2)
+	_strip_rect = Rect2i()
+	size = capsule
 
 
 ## Ends a press. Returns `true` when it settled as a drag (and therefore not a
@@ -1949,12 +1994,15 @@ func end_drag(work := Rect2i()) -> bool:
 
 
 func _resolve_click() -> void:
-	if _mode == "docked":
-		# A click on the strip slides it out; the next click on the capsule
-		# follows the configured action.
+	if _mode == "docked" and not _hover_peek:
+		# A click on the resting strip slides the capsule out; the next click on
+		# that capsule follows the configured action.
 		_hover_peek = true
 		_slide_out()
 		return
+	# Docked-but-peeked is a capsule on screen like any other, so a click on it
+	# must act instead of sliding it out a second time. Treating it as "still
+	# docked" swallowed every click made during a hover peek.
 	clicked.emit()
 
 

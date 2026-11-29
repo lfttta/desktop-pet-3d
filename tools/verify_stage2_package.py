@@ -68,7 +68,7 @@ def run_runtime_smoke(package: Path, report: Path, root: Path) -> None:
     shutil.copy2(status_path, report / "stage2-runtime-smoke.json")
 
 def verify_package(package: Path, report: Path) -> None:
-    for relative in ["Pet3D.exe", "Pet3D.pck", "pet_window.windows.release.x86_64.dll", "service/pet-service.exe", "README-stage2.md", "THIRD_PARTY_NOTICES.md"]:
+    for relative in ["Pet3D.exe", "Pet3D.pck", "pet_window.windows.release.x86_64.dll", "service/pet-service.exe", "README-stage2.md", "THIRD_PARTY_NOTICES.md", "LICENSE"]:
         if not (package / relative).is_file():
             raise AssertionError("Missing " + relative)
     manifest = json.loads((package / "manifest.json").read_text("utf-8"))

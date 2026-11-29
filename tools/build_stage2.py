@@ -173,7 +173,11 @@ def main() -> None:
             temporary = destination.with_suffix('.tres.new')
             shutil.copy2(staged, temporary)
             os.replace(temporary, destination)
-    run('python-tests', [sys.executable, '-B', '-m', 'pytest', 'tests/service', 'tests/assets', '-q', '-p', 'no:cacheprovider', '--basetemp', str(ROOT / 'build/stage2/test-python')])
+    # The service suite alone takes about 250 s on an otherwise idle machine
+    # (measured 2026-11-29). The old 300 s default left 50 s of headroom, so
+    # any background load turned a passing suite into a timeout. 900 s keeps
+    # the gate meaningful while tolerating a busy workstation.
+    run('python-tests', [sys.executable, '-B', '-m', 'pytest', 'tests/service', 'tests/assets', '-q', '-p', 'no:cacheprovider', '--basetemp', str(ROOT / 'build/stage2/test-python')], timeout=900)
     godot('baseline', str(ROOT / 'tools/assets/verify_recovery.gd'), 'GODETTE_REGRESSION failures=0')
     godot('runtime', str(ROOT / 'tools/assets/verify_recovery_runtime.gd'), 'failures=0')
     for name, marker in [('protocol', 'PROTOCOL_TESTS'), ('app_settings', 'APP_SETTINGS_TESTS'), ('windows', 'WINDOW_TESTS'), ('service_client', 'SERVICE_CLIENT_TESTS'), ('chat_framework', 'CHAT_FRAMEWORK_TESTS'), ('action_menu', 'ACTION_MENU_TESTS'), ('action_wiring', 'ACTION_WIRING_TESTS'), ('v3_core', 'V3_CORE_TESTS'), ('v3_panels', 'V3_PANELS_TESTS'), ('stage2_libraries', 'STAGE2_LIBRARY_TESTS'), ('stage2_controllers', 'STAGE2_CONTROLLER_TESTS'), ('stage2_character_catalog', 'STAGE2_CATALOG_TESTS'), ('stage2_character_view', 'STAGE2_CHARACTER_VIEW_TESTS'), ('godette_performance', 'GODETTE_PERFORMANCE'), ('godette_lifecycle', 'GODETTE_LIFECYCLE'), ('desktop_settings', 'DESKTOP_SETTINGS_TESTS'), ('emotion_presenter', 'EMOTION_PRESENTER_TESTS'), ('motion_physics', 'MOTION_PHYSICS_TESTS'), ('motion_wiring', 'MOTION_WIRING_TESTS'), ('walk_plan', 'WALK_PLAN_TESTS'), ('behavior_controller', 'BEHAVIOR_CONTROLLER_TESTS'), ('walk_wiring', 'WALK_WIRING_TESTS'), ('leg_contact', 'LEG_CONTACT_TESTS'), ('speech_bubble', 'SPEECH_BUBBLE_TESTS'), ('bubble_input', 'BUBBLE_INPUT_TESTS'), ('hotkeys', 'HOTKEYS_TESTS'), ('memory_panel', 'MEMORY_PANEL_TESTS'), ('greeting', 'GREETING_TESTS'), ('tts_player', 'TTS_PLAYER_TESTS'), ('pet_interactions', 'PET_INTERACTION_TESTS'), ('vision_wiring', 'VISION_WIRING_TESTS'), ('ai_endpoints', 'AI_ENDPOINTS_TESTS'), ('island', 'ISLAND_TESTS'), ('island_card', 'ISLAND_CARD_TESTS'), ('island_settings', 'ISLAND_SETTINGS_TESTS'), ('island_theme', 'ISLAND_THEME_TESTS'), ('features_page', 'FEATURES_PAGE_TESTS'), ('dialogue_settings', 'DIALOGUE_SETTINGS_TESTS'), ('island_effects_wiring', 'ISLAND_EFFECTS_WIRING_TESTS'), ('chat_appearance', 'CHAT_APPEARANCE_TESTS')]:
@@ -212,7 +216,7 @@ def main() -> None:
         run('service-build', [sys.executable, '-B', 'tools/build_service.py', '--output', str(candidate / 'service')])
         run('frozen-service-tests', [sys.executable, '-B', '-m', 'pytest', 'tests/service', '-q', '-p', 'no:cacheprovider', '--service-exe', str(candidate / 'service/pet-service.exe'), '--basetemp', str(ROOT / 'build/stage2/test-frozen')])
         run('export', [str(ENGINE), '--headless', '--path', str(APP), '--export-release', 'Windows', str(candidate / 'Pet3D.exe')])
-        for filename in ['README-stage2.md', 'THIRD_PARTY_NOTICES.md']:
+        for filename in ['README-stage2.md', 'THIRD_PARTY_NOTICES.md', 'LICENSE']:
             shutil.copy2(ROOT / filename, candidate / filename)
         # The app reads data/expression/phrases.json at runtime (the line it says
         # when clicked). The service carries its own copy under service/_internal/data,

@@ -6,10 +6,14 @@ VRM adaptation: Lyuma
 Source: https://github.com/SirRichard94/low-poly-godette
 Embedded VRM metadata: title "Low-Poly Godette", version "0.21", licenseName "CC_BY".
 The supplied VRM is copied byte-for-byte. Preserve this attribution with distributions.
+CC BY 3.0 allows redistribution with attribution, so this model ships in the runtime
+package and appears in the public repository.
 
-Idle / wave motions
-Converted solely from the user's Idle.fbx and Waving.fbx, not from model-bundled clips.
-No motion license evidence accompanied these files; public redistribution clearance
-has not been established. See docs/reports/stage-0/assets.md before public packaging.
+Idle / wave motions and the baked action library
+Converted solely from user-supplied Mixamo-style motion files, not from model-bundled
+clips. No motion license evidence accompanied these files, and public redistribution
+clearance has not been established. They appear in this repository so the build and
+its tests can be reproduced; that is not a redistribution grant. See
+"动作资产：不授予再分发" in THIRD_PARTY_NOTICES.md and docs/reports/stage-0/assets.md.
 
 This repository contains exactly one character model: Godette.

@@ -38,6 +38,8 @@ venv/
 *.pdb
 *.ilk
 *.exp
+# 重编原生桥时 MSVC 留下的旧 DLL 备份（~ 前缀），不属于产品文件
+~*.dll
 
 # ========== 大体积本地资料：不入库，原地保留 ==========
 backups/
@@ -47,6 +49,9 @@ prototypes/
 # ========== 临时日志（docs/reports 下的验收证据仍入库） ==========
 candidate-*-review.log
 *-reexport.log
+build-*.log
+pytest-run*.log
+history-scan.txt
 
 # ========== 本地覆盖率数据（用 coverage 生成，不入库） ==========
 .coverage
